@@ -16,7 +16,7 @@
  *
  * @module
  */
-import { type XorPRG, createCipher, createPRG, rotl } from './_arx.ts';
+import { type XorPRG, createCipher, createPRG, _getPoly1305Output, rotl } from './_arx.ts';
 import { poly1305 } from './_poly1305.ts';
 import {
   type ARXCipher,
@@ -25,9 +25,9 @@ import {
   type TRet,
   type XorStream,
   abytes,
+  _checkExtraAAD,
   clean,
   equalBytes,
-  getOutput,
   isLE,
   swap32IfBE,
   u64Lengths,
@@ -142,11 +142,12 @@ export function hchacha(
   const i2 = isLE ? i : swap32IfBE(i.slice(0, 4));
   const t = new Uint32Array(16);
   chachaCore(s2, k2, i2.subarray(1), t, i2[0]);
+  // Subtract inside the scratch block: `out` may alias `s` / `i`, so finish reading them first.
+  t[0] -= s2[0]; t[1] -= s2[1]; t[2] -= s2[2]; t[3] -= s2[3];
+  t[12] -= i2[0]; t[13] -= i2[1]; t[14] -= i2[2]; t[15] -= i2[3];
   let oi = 0;
-  out[oi++] = (t[0] - s2[0]) | 0; out[oi++] = (t[1] - s2[1]) | 0;
-  out[oi++] = (t[2] - s2[2]) | 0; out[oi++] = (t[3] - s2[3]) | 0;
-  out[oi++] = (t[12] - i2[0]) | 0; out[oi++] = (t[13] - i2[1]) | 0;
-  out[oi++] = (t[14] - i2[2]) | 0; out[oi++] = (t[15] - i2[3]) | 0;
+  out[oi++] = t[0]; out[oi++] = t[1]; out[oi++] = t[2]; out[oi++] = t[3];
+  out[oi++] = t[12]; out[oi++] = t[13]; out[oi++] = t[14]; out[oi++] = t[15];
   swap32IfBE(out);
   if (!isLE) clean(s2, k2, i2);
   clean(t);
@@ -303,13 +304,12 @@ const updatePadded = (h: ReturnType<typeof poly1305.create>, msg: TArg<Uint8Arra
 // RFC 8439 §2.6.1 poly1305_key_gen returns `block[0..31]`, so AEAD key
 // generation only needs 32 zero bytes.
 const ZEROS32 = /* @__PURE__ */ new Uint8Array(32);
-function computeTag(
+function startTag(
   fn: TArg<XorStream>,
   key: TArg<Uint8Array>,
   nonce: TArg<Uint8Array>,
-  ciphertext: TArg<Uint8Array>,
   AAD?: TArg<Uint8Array>
-): TRet<Uint8Array> {
+): ReturnType<typeof poly1305.create> {
   if (AAD !== undefined) abytes(AAD, undefined, 'AAD');
   // RFC 8439 §2.6 / §2.8: derive the Poly1305 one-time key from counter 0,
   // then MAC AAD || pad16(AAD) || ciphertext || pad16(ciphertext) || len(AAD) || len(ciphertext).
@@ -318,17 +318,22 @@ function computeTag(
     nonce as TRet<Uint8Array>,
     ZEROS32 as TRet<Uint8Array>
   );
-  const lengths = u64Lengths(ciphertext.length, AAD ? AAD.length : 0, true);
-
-  // Methods below can be replaced with
-  // `return poly1305_computeTag_small(authKey, lengths, ciphertext, AAD)`
-  // from `test/misc/micro-ciphers.ts`.
   const h = poly1305.create(authKey);
+  clean(authKey);
   if (AAD) updatePadded(h, AAD);
+  return h;
+}
+
+function finishTag(
+  h: ReturnType<typeof poly1305.create>,
+  ciphertext: TArg<Uint8Array>,
+  aadLength: number
+): TRet<Uint8Array> {
+  const lengths = u64Lengths(ciphertext.length, aadLength, true);
   updatePadded(h, ciphertext);
   h.update(lengths);
   const res = h.digest();
-  clean(authKey, lengths);
+  clean(lengths);
   return res;
 }
 
@@ -341,34 +346,54 @@ function computeTag(
  */
 export const _poly1305_aead =
   (xorStream: TArg<XorStream>) =>
-  (key: TArg<Uint8Array>, nonce: TArg<Uint8Array>, AAD?: TArg<Uint8Array>): CipherWithOutput => {
-    // This borrows caller key/nonce/AAD buffers by reference; mutating them after construction
-    // changes future encrypt/decrypt results.
+  (
+    key: TArg<Uint8Array>,
+    nonce: TArg<Uint8Array>,
+    AAD?: TArg<Uint8Array>,
+    ...extra: []
+  ): CipherWithOutput => {
+    _checkExtraAAD(extra, true);
+    // This borrows key/nonce/AAD buffers by reference; mutating them after construction changes
+    // future encrypt/decrypt results. Public wrapCipher exports pass an owned nonce copy.
     const tagLength = 16;
+    // Pin AAD to its current length for one call: a length-tracking view over a growable buffer
+    // could otherwise MAC one length of AAD bytes and encode a different len(AAD) block.
+    const fixAAD = () =>
+      AAD === undefined ? undefined : abytes(AAD, undefined, 'AAD').subarray(0, AAD.length);
     return {
       encrypt(plaintext: TArg<Uint8Array>, output?: TArg<Uint8Array>): TRet<Uint8Array> {
+        const aad = fixAAD();
         const plength = plaintext.length;
-        output = getOutput(plength + tagLength, output, false);
-        output.set(plaintext);
+        output = _getPoly1305Output(plength + tagLength, output, key, nonce, aad);
         const oPlain = output.subarray(0, -tagLength);
-        // RFC 8439 §2.8: payload encryption starts at counter 1 because counter 0 produced the OTK.
-        xorStream(
-          key as TRet<Uint8Array>,
-          nonce as TRet<Uint8Array>,
-          oPlain as TRet<Uint8Array>,
-          oPlain as TRet<Uint8Array>,
-          1
-        );
-        const tag = computeTag(xorStream, key, nonce, oPlain, AAD);
+        // Deriving the counter-0 MAC key validates the stream's key and nonce before any write.
+        const h = startTag(xorStream, key, nonce, aad);
+        try {
+          oPlain.set(plaintext);
+          xorStream(
+            key as TRet<Uint8Array>,
+            nonce as TRet<Uint8Array>,
+            oPlain as TRet<Uint8Array>,
+            oPlain as TRet<Uint8Array>,
+            1
+          );
+        } catch (error) {
+          h.destroy();
+          throw error;
+        }
+        const tag = finishTag(h, oPlain, aad?.length ?? 0);
         output.set(tag, plength); // append tag
         clean(tag);
         return output as TRet<Uint8Array>;
       },
       decrypt(ciphertext: TArg<Uint8Array>, output?: TArg<Uint8Array>): TRet<Uint8Array> {
-        output = getOutput(ciphertext.length - tagLength, output, false);
+        // The tag check consumes AAD before the first plaintext write.
+        const aad = fixAAD();
+        output = _getPoly1305Output(ciphertext.length - tagLength, output, key, nonce);
         const data = ciphertext.subarray(0, -tagLength);
         const passedTag = ciphertext.subarray(-tagLength);
-        const tag = computeTag(xorStream, key, nonce, data, AAD);
+        const h = startTag(xorStream, key, nonce, aad);
+        const tag = finishTag(h, data, aad?.length ?? 0);
         // RFC 8439 §2.8 / §4: authenticate ciphertext before decrypting it, and compare tags with
         // the constant-time equalBytes() helper rather than decrypting speculative plaintext first.
         if (!equalBytes(passedTag, tag)) {

@@ -17,13 +17,12 @@
  *   and {@link https://cr.yp.to/snuffle.html | website}.
  * @module
  */
-import { createCipher, rotl } from './_arx.ts';
+import { createCipher, _getPoly1305Output, rotl } from './_arx.ts';
 import { poly1305 } from './_poly1305.ts';
 import {
   abytes,
   clean,
   equalBytes,
-  getOutput,
   isLE,
   swap32IfBE,
   wrapCipher,
@@ -127,12 +126,13 @@ export function hsalsa(
   const i2 = isLE ? i : swap32IfBE(i.slice(0, 4));
   const t = new Uint32Array(16);
   salsaCore(s2, k2, i2.subarray(0, 2), t, i2[2], 20, i2[3]);
+  // Subtract inside the scratch block: `out` may alias `s` / `i`, so finish reading them first.
+  t[0] -= s2[0]; t[5] -= s2[1]; t[10] -= s2[2]; t[15] -= s2[3];
+  t[6] -= i2[0]; t[7] -= i2[1]; t[8] -= i2[2]; t[9] -= i2[3];
   let oi = 0;
   // XSalsa20 takes words 0,5,10,15 and 6,7,8,9 as the 32-byte subkey material.
-  out[oi++] = (t[0] - s2[0]) | 0; out[oi++] = (t[5] - s2[1]) | 0;
-  out[oi++] = (t[10] - s2[2]) | 0; out[oi++] = (t[15] - s2[3]) | 0;
-  out[oi++] = (t[6] - i2[0]) | 0; out[oi++] = (t[7] - i2[1]) | 0;
-  out[oi++] = (t[8] - i2[2]) | 0; out[oi++] = (t[9] - i2[3]) | 0;
+  out[oi++] = t[0]; out[oi++] = t[5]; out[oi++] = t[10]; out[oi++] = t[15];
+  out[oi++] = t[6]; out[oi++] = t[7]; out[oi++] = t[8]; out[oi++] = t[9];
   swap32IfBE(out);
   if (!isLE) clean(s2, k2, i2);
   clean(t);
@@ -224,15 +224,21 @@ export const __TESTS: {
 export const xsalsa20poly1305: TRet<ARXCipher> = /* @__PURE__ */ wrapCipher(
   { blockSize: 64, nonceLength: 24, tagLength: 16 },
   (key: TArg<Uint8Array>, nonce: TArg<Uint8Array>): TRet<CipherWithOutput> => {
-    // This borrows caller key/nonce buffers by reference; mutating them after construction changes
-    // later encrypt/decrypt outputs.
+    // This borrows the key by reference (mutating it changes later outputs); wrapCipher passes an
+    // owned nonce copy.
+    const workspace = (length: number, output?: TArg<Uint8Array>) => {
+      // Borrowed views may have been resized or detached since construction.
+      abytes(key, 32, 'arx key');
+      abytes(nonce, 24, 'nonce');
+      return _getPoly1305Output(length, output, key, nonce);
+    };
     return {
       encrypt(plaintext: TArg<Uint8Array>, output?: TArg<Uint8Array>): TRet<Uint8Array> {
         // xsalsa20poly1305 optimizes by calculating auth key during the same call as encryption.
         // Unfortunately, makes it hard to separate tag calculation & encryption itself,
         // because 32 bytes is half-block of 64-byte salsa.
         // Need 32 extra bytes up front for the auth-key scratch area described above.
-        output = getOutput(plaintext.length + 32, output, false);
+        output = workspace(plaintext.length + 32, output);
         // output[0..32] = Poly1305 auth key, output[32..] = plaintext then ciphertext.
         const authKey = output.subarray(0, 32);
         const ciphPlaintext = output.subarray(32);
@@ -254,7 +260,7 @@ export const xsalsa20poly1305: TRet<ARXCipher> = /* @__PURE__ */ wrapCipher(
         // Authenticate the ciphertext before decrypting it; on tag failure the scratch/output
         // buffer may already contain copied ciphertext and derived auth-key material.
         abytes(ciphertext, undefined, 'data');
-        output = getOutput(ciphertext.length + 32, output, false);
+        output = workspace(ciphertext.length + 32, output);
         // output[0..32] is auth-key scratch, output[32..48] is passed tag,
         // output[48..] is ciphertext then plaintext.
         const tmp = output.subarray(0, 32);
@@ -285,6 +291,7 @@ export const xsalsa20poly1305: TRet<ARXCipher> = /* @__PURE__ */ wrapCipher(
  * for `crypto_box`.
  * @param key - 32-byte key.
  * @param nonce - 24-byte nonce.
+ * @param extra - Unsupported arguments forwarded for AAD validation.
  * @returns Wrapper with `seal()` and `open()` helpers.
  * @example
  * Uses the libsodium-style `seal()` and `open()` wrapper.
@@ -300,12 +307,13 @@ export const xsalsa20poly1305: TRet<ARXCipher> = /* @__PURE__ */ wrapCipher(
  */
 export function secretbox(
   key: TArg<Uint8Array>,
-  nonce: TArg<Uint8Array>
+  nonce: TArg<Uint8Array>,
+  ...extra: []
 ): TRet<{
   seal: (plaintext: TArg<Uint8Array>, output?: TArg<Uint8Array>) => TRet<Uint8Array>;
   open: (ciphertext: TArg<Uint8Array>, output?: TArg<Uint8Array>) => TRet<Uint8Array>;
 }> {
-  const xs = xsalsa20poly1305(key, nonce);
+  const xs = xsalsa20poly1305(key, nonce, ...extra);
   return { seal: xs.encrypt, open: xs.decrypt } as TRet<{
     seal: (plaintext: TArg<Uint8Array>, output?: TArg<Uint8Array>) => TRet<Uint8Array>;
     open: (ciphertext: TArg<Uint8Array>, output?: TArg<Uint8Array>) => TRet<Uint8Array>;

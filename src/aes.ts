@@ -22,9 +22,9 @@
 import { ghash, polyval } from './_polyval.ts';
 // prettier-ignore
 import {
-  abytes, aexists, anumber, aoutput32,
+  abool, abytes, aexists, anumber, aoutput32,
   byteSwap,
-  clean, complexOverlapBytes, concatBytes,
+  _checkExtraAAD, checkOpts, clean, complexOverlapBytes, concatBytes,
   copyBytes, createView, equalBytes, getOutput, isAligned32,
   isLE,
   overlapBytes,
@@ -188,7 +188,7 @@ const xPowers = /* @__PURE__ */ (() => {
 
 /** Forward AES key expansion used across ECB/CBC/CTR/GCM/CMAC/KW-style paths. */
 function expandKeyLE(key: TArg<Uint8Array>): TRet<Uint32Array> {
-  abytes(key);
+  abytes(key, undefined, 'aes key');
   const len = key.length;
   validateKeyLength(key);
   const { sbox2 } = tableEncoding;
@@ -412,6 +412,7 @@ function ctr32(
   abytes(nonce, BLOCK_SIZE, 'nonce');
   abytes(src);
   dst = getOutput(src.length, dst);
+  complexOverlapBytes(src, dst);
   const ctr = nonce; // write new value to nonce, so it can be re-used
   const c32 = u32(ctr);
   const view = createView(ctr);
@@ -585,7 +586,11 @@ function validatePKCS(data: TArg<Uint8Array>, pkcs5: boolean): TRet<Uint8Array> 
   // if (invalidLen) throw new Error('aes/pkcs7: ciphertext length must be multiple of 16');
   // Padding rejection is observable as a decrypt failure; authenticate CBC/ECB
   // ciphertexts before decrypting or use `disablePadding` in a higher-level protocol.
-  if (!valid) throw new Error('aes: bad decrypt');
+  if (!valid) {
+    // `data` can be the caller-provided output: don't leave rejected plaintext in it.
+    clean(data);
+    throw new Error('aes: bad decrypt');
+  }
   return data.subarray(0, len - lastByte) as TRet<Uint8Array>;
 }
 
@@ -610,6 +615,11 @@ export type BlockOpts = {
    */
   disablePadding?: boolean;
 };
+
+function paddingEnabled(opts: BlockOpts): boolean {
+  const { disablePadding = false } = checkOpts({ disablePadding: false }, opts);
+  return !abool(disablePadding, 'disablePadding');
+}
 
 /**
  * **ECB** (Electronic Codebook): Deterministic encryption; identical plaintext blocks yield
@@ -636,7 +646,7 @@ export const ecb: TRet<
 > = /* @__PURE__ */ wrapCipher(
   { blockSize: 16 },
   function aesecb(key: TArg<Uint8Array>, opts: BlockOpts = {}): TRet<CipherWithOutput> {
-    const pkcs5 = !opts.disablePadding;
+    const pkcs5 = paddingEnabled(opts);
     return {
       encrypt(plaintext: TArg<Uint8Array>, dst?: TArg<Uint8Array>): TRet<Uint8Array> {
         const outLen = validateBlockEncrypt(plaintext, pkcs5, dst);
@@ -720,7 +730,7 @@ export const cbc: TRet<
     iv: TArg<Uint8Array>,
     opts: BlockOpts = {}
   ): TRet<CipherWithOutput> {
-    const pkcs5 = !opts.disablePadding;
+    const pkcs5 = paddingEnabled(opts);
     return {
       encrypt(plaintext: TArg<Uint8Array>, dst?: TArg<Uint8Array>): TRet<Uint8Array> {
         // Validate inputs before expanding the key, so a validation throw
@@ -832,7 +842,7 @@ export const cfb: TRet<
       dst = getOutput(srcLen, dst);
       // CFB feeds back previous ciphertext, so overlapping src/dst could
       // overwrite bytes that are still needed as the next feedback block.
-      if (overlapBytes(src, dst)) throw new Error('overlapping src and dst not supported');
+      if (overlapBytes(src, dst)) throw new RangeError('overlapping src and dst not supported');
       const xk = expandKeyLE(key);
       let _iv = iv;
       const toClean: (Uint8Array | Uint32Array)[] = [xk];
@@ -949,8 +959,10 @@ export const gcm: TRet<
   function aesgcm(
     key: TArg<Uint8Array>,
     nonce: TArg<Uint8Array>,
-    AAD?: TArg<Uint8Array>
+    AAD?: TArg<Uint8Array>,
+    ...extra: []
   ): TRet<Cipher> {
+    _checkExtraAAD(extra, true);
     // SP 800-38D lets implementations narrow supported IV lengths.
     // This wrapper intentionally requires at least 8 bytes; OpenSSL accepts shorter IVs too.
     // 12-byte nonces take the fast path; other allowed lengths use GHASH to derive J0.
@@ -1075,15 +1087,17 @@ export const gcmsiv: TRet<
   function aessiv(
     key: TArg<Uint8Array>,
     nonce: TArg<Uint8Array>,
-    AAD?: TArg<Uint8Array>
+    AAD?: TArg<Uint8Array>,
+    ...extra: []
   ): TRet<Cipher> {
+    _checkExtraAAD(extra, true);
     const tagLength = 16;
     // From RFC 8452: Section 6
     const AAD_LIMIT = limit('AAD', 0, 2 ** 36);
     const PLAIN_LIMIT = limit('plaintext', 0, 2 ** 36);
     const NONCE_LIMIT = limit('nonce', 12, 12);
     const CIPHER_LIMIT = limit('ciphertext', 16, 2 ** 36 + 16);
-    abytes(key);
+    abytes(key, undefined, 'aes key');
     // RFC 8452 only standardizes 16-byte and 32-byte key-generating keys.
     // The accepted 24-byte path is a local AES-192 extension outside the RFC-defined AEADs.
     validateKeyLength(key);
@@ -1517,15 +1531,19 @@ class _AesCtrDRBG implements PRG {
     abytes(seed, this.state.length, 'seed');
     // Copy caller entropy before XORing in personalization/additional input,
     // then wipe the mixed seed material after CTR_DRBG_Update consumes it.
-    const _seed = seed.slice();
-    if (info) {
-      abytes(info);
-      if (info.length > _seed.length) throw new Error('info length is too big');
-      for (let i = 0; i < info.length; i++) _seed[i] ^= info[i];
+    const _seed = copyBytes(seed);
+    try {
+      // Only `undefined` means "no additional input"; an empty Uint8Array is valid empty input.
+      if (info !== undefined) {
+        abytes(info, undefined, 'info');
+        if (info.length > _seed.length) throw new RangeError('info length is too big');
+        for (let i = 0; i < info.length; i++) _seed[i] ^= info[i];
+      }
+      this.update(_seed);
+      this.reseedCnt = 1;
+    } finally {
+      _seed.fill(0);
     }
-    this.update(_seed);
-    _seed.fill(0);
-    this.reseedCnt = 1;
   }
   // Optional `info` is additional input for the pre/post-update steps; bytes
   // SP 800-90A Rev. 1 CTR_DRBG without a derivation function limits
@@ -1534,13 +1552,15 @@ class _AesCtrDRBG implements PRG {
     if (this.destroyed) throw new Error('cannot use destroyed DRBG');
     anumber(len);
     // SP 800-90A Table 3 caps AES CTR_DRBG requests at 2^16 bits = 65536 bytes.
-    if (len > 2 ** 16) throw new Error('requested output is too big');
+    if (len > 2 ** 16) throw new RangeError('requested output is too big');
     // The spec allows generate while reseed_counter == reseed_interval and increments afterwards.
     if (this.reseedCnt > 2 ** 48) throw new Error('entropy exhausted');
-    if (info) {
-      abytes(info);
-      if (info.length > this.state.length) throw new Error('info length is too big');
-      this.update(info);
+    // Only `undefined` means "no additional input"; null / 0 / '' are type errors.
+    if (info !== undefined) {
+      abytes(info, undefined, 'info');
+      if (info.length > this.state.length) throw new RangeError('info length is too big');
+      // SP 800-90A skips the pre-generate update for empty additional input.
+      if (info.length) this.update(info);
     }
     const res = new Uint8Array(len);
     ctr(this.key, this.nonce).encrypt(res, res);
@@ -1708,7 +1728,7 @@ class _CMAC implements IHash2 {
   private xk: Uint32Array;
 
   constructor(key: TArg<Uint8Array>) {
-    abytes(key);
+    abytes(key, undefined, 'aes key');
     validateKeyLength(key);
     this.xk = expandKeyLE(key);
     this.buffer = new Uint8Array(BLOCK_SIZE);
@@ -1978,7 +1998,7 @@ export const aessiv: TRet<
       throw new Error('"AAD" expected <= 126 items');
     }
     AAD.forEach((aad) => abytes(aad));
-    abytes(key);
+    abytes(key, undefined, 'aes key');
     if (![32, 48, 64].includes(key.length))
       throw new Error('"aes key" expected Uint8Array of length 32/48/64, got length=' + key.length);
 

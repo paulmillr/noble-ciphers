@@ -2,6 +2,7 @@ import { describe, it } from '@paulmillr/jsbt/test.js';
 import * as fc from '@paulmillr/jsbt/random.js';
 import { deepStrictEqual as eql, throws } from 'node:assert';
 import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import * as u from '../src/utils.ts';
 import {
   bytesToHex,
@@ -46,6 +47,23 @@ export function test({ describe, it } = BT) {
       for (let v of TYPE_TEST.bytes) {
         throws(() => bytesToHex(v));
       }
+    });
+    it('bytesToHex encodes full and partial batches from an offset view', () => {
+      const cycle = Uint8Array.from({ length: 256 }, (_, i) => i);
+      const expected = Array.from(cycle, (byte) => byte.toString(16).padStart(2, '0')).join('');
+      const data = new Uint8Array(1024 * 1024 + 1).subarray(1);
+      for (let i = 0; i < data.length; i += cycle.length) data.set(cycle, i);
+      for (const len of [0, 4095, 4096, 4097, 8193, data.length]) {
+        eql(
+          bytesToHex(data.subarray(0, len)),
+          expected.repeat(Math.ceil(len / 256)).slice(0, 2 * len)
+        );
+      }
+    });
+    it('bytesToHex rejects detached byte arrays', () => {
+      const data = Uint8Array.of(0xab, 0xcd);
+      structuredClone(data.buffer, { transfer: [data.buffer] });
+      throws(() => bytesToHex(data), TypeError);
     });
     it('hexToBytes <=> bytesToHex roundtrip', () =>
       fc.assert(
@@ -150,6 +168,93 @@ export function test({ describe, it } = BT) {
         eql(getOutput(32, out as any, false), out);
       }
       throws(() => getOutput(32, { length: 32, byteOffset: 0 } as any, false), TypeError);
+      throws(() => getOutput(32, t, undefined), /aligned/); // undefined keeps the aligned default
+      for (const bad of [0, 1, 'false', null, {}])
+        throws(() => getOutput(32, undefined, bad as any), /onlyAligned.*expected boolean/);
+      for (const bad of ['32', null, 32n, undefined])
+        throws(() => getOutput(bad as any), TypeError);
+      for (const bad of [-1, 1.5, NaN, Infinity]) throws(() => getOutput(bad), RangeError);
+    });
+    it('checkOpts', () => {
+      eql(u.checkOpts({ a: 1 }, { a: 2 }), { a: 2 });
+      throws(() => u.checkOpts({}, null as any), {
+        name: 'TypeError',
+        message: '"opts" expected object, got null',
+      });
+      for (const bad of [undefined, 1, 'x', true])
+        throws(() => u.checkOpts({}, bad as any), /"opts" expected object, got type=/);
+      for (const bad of [[], new Uint8Array(1), new DataView(new ArrayBuffer(1))])
+        throws(() => u.checkOpts({}, bad as any), TypeError);
+      // Unknown own enumerable keys are still merged.
+      eql(u.checkOpts({ a: 1 }, { b: 2 } as any), { a: 1, b: 2 });
+      const proto = Object.prototype as any;
+      // (a) Object.prototype pollution of a known key is ignored; the default stays own.
+      proto.a = 5;
+      try {
+        const res = u.checkOpts({ a: 1 }, {});
+        eql(res, { a: 1 });
+        eql(Object.prototype.hasOwnProperty.call(res, 'a'), true);
+        eql(u.checkOpts({ a: 1 }, Object.create(null)), { a: 1 });
+      } finally {
+        delete proto.a;
+      }
+      // (b) Known keys inherited from any other prototype throw.
+      throws(() => u.checkOpts({ a: 1 }, Object.create({ a: 2 })), {
+        name: 'TypeError',
+        message: '"a" option must be an own property',
+      });
+      // Unknown inherited keys are ignored (never copied), as with Object.assign.
+      eql(u.checkOpts({ a: 1 }, Object.create({ b: 2 })), { a: 1 });
+      // (c) class instance, (d) cross-realm object, (e) null-prototype object
+      class Opts {
+        a = 3;
+      }
+      eql(u.checkOpts({ a: 1 }, new Opts()), { a: 3 });
+      eql(u.checkOpts({ a: 1 }, runInNewContext('({ a: 3 })')), { a: 3 });
+      eql(u.checkOpts({ a: 1 }, Object.assign(Object.create(null), { a: 3 })), { a: 3 });
+      eql(u.checkOpts({ a: 1 }, new Proxy({ a: 3 }, {})), { a: 3 });
+      // Exotic built-ins are not empty option bags.
+      for (const o of [
+        new Date(),
+        new Map(),
+        new Set(),
+        /x/,
+        new Error('x'),
+        Promise.resolve(),
+        Object(1),
+        Object('s'),
+        new ArrayBuffer(1),
+        (function () {
+          return arguments;
+        })(),
+        runInNewContext('new Map()'),
+      ])
+        throws(() => u.checkOpts({ a: 1 }, o as any), TypeError);
+      // Own "__proto__" would set the merged object's prototype through Object.assign.
+      throws(() => u.checkOpts({ a: 1 }, JSON.parse('{"__proto__":{"a":2}}')), {
+        name: 'TypeError',
+        message: '"opts.__proto__" is not allowed',
+      });
+    });
+    it('_getOwnOption', () => {
+      eql(u._getOwnOption({ a: 1 }, 'a'), 1);
+      eql(u._getOwnOption({}, 'a'), undefined);
+      eql(u._getOwnOption(Object.create(null), 'a'), undefined);
+      eql(
+        u._getOwnOption(
+          {
+            get a() {
+              return 2;
+            },
+          },
+          'a'
+        ),
+        2
+      );
+      // Inherited Object.prototype members are treated as absent.
+      eql(u._getOwnOption({}, 'toString'), undefined);
+      const child = Object.create(Object.create({ a: 1 }));
+      throws(() => u._getOwnOption(child, 'a'), TypeError);
     });
     it('u64Lengths', () => {
       eql(
@@ -191,6 +296,14 @@ export function test({ describe, it } = BT) {
     it('aexists', () => {
       eql(u.aexists({}), undefined);
       throws(() => u.aexists({ destroyed: true }));
+      eql(u.aexists({ finished: true }, false), undefined);
+      eql(u.aexists({}, undefined), undefined);
+      throws(() => u.aexists({ finished: true }), /digest\(\) was already called/);
+      for (const bad of [null, 0, 1, '', 'true', {}])
+        throws(() => u.aexists({}, bad as any), {
+          name: 'TypeError',
+          message: /"checkFinished" expected boolean/,
+        });
     });
     it('aoutput', () => {
       eql(u.aoutput(new Uint8Array(10), { outputLen: 5 }), undefined);
@@ -231,7 +344,10 @@ export function test({ describe, it } = BT) {
     it('complexOverlapBytes', () => {
       const buffer = new Uint8Array(10);
       const input = buffer.subarray(0, 4);
-      throws(() => u.complexOverlapBytes(input, buffer.subarray(2, 6)), /complex overlap/);
+      throws(() => u.complexOverlapBytes(input, buffer.subarray(2, 6)), {
+        name: 'RangeError',
+        message: /complex overlap/,
+      });
       // Exact in-place and output-before-input layouts do not overwrite unread input.
       eql(u.complexOverlapBytes(input, input), undefined);
       eql(u.complexOverlapBytes(buffer.subarray(2, 6), buffer.subarray(0, 4)), undefined);

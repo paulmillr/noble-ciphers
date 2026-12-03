@@ -52,7 +52,9 @@ import {
   copyBytes,
   getOutput,
   isAligned32,
+  isBytes,
   isLE,
+  overlapBytes,
   randomBytes,
   swap32IfBE,
   u32,
@@ -236,11 +238,28 @@ function runCipher(
  * @throws If the core callback, key size, counter, or output sizing is invalid. {@link Error}
  */
 export function createCipher(core: TArg<CipherCoreFn>, opts: TArg<CipherOpts>): TRet<XorStream> {
-  const { allowShortKeys, extendNonceFn, counterLength, counterRight, rounds } = checkOpts(
-    { allowShortKeys: false, counterLength: 8, counterRight: false, rounds: 20 },
+  // Explicit `undefined` means default; any other non-boolean / non-number value is rejected below.
+  // Every known key is listed so checkOpts reads it as an own option and never falls back to a
+  // (possibly polluted) Object.prototype value.
+  const {
+    allowShortKeys = false,
+    extendNonceFn,
+    counterLength = 8,
+    counterRight = false,
+    rounds = 20,
+  } = checkOpts(
+    {
+      allowShortKeys: undefined,
+      extendNonceFn: undefined,
+      counterLength: undefined,
+      counterRight: undefined,
+      rounds: undefined,
+    } as CipherOpts,
     opts
   );
   if (typeof core !== 'function') throw new Error('core must be a function');
+  if (extendNonceFn !== undefined && typeof extendNonceFn !== 'function')
+    throw new TypeError('"extendNonceFn" expected function, got type=' + typeof extendNonceFn);
   anumber(counterLength);
   anumber(rounds);
   abool(counterRight);
@@ -295,9 +314,10 @@ export function createCipher(core: TArg<CipherCoreFn>, opts: TArg<CipherOpts>): 
     // chacha20:     12  (4-byte counter)
     // xsalsa20:     24  (16 -> hsalsa,  8 -> old nonce)
     // xchacha20:    24  (16 -> hchacha, 8 -> old nonce)
-    // Copy before taking u32(...) views on misaligned inputs, and on big-endian so later
-    // swap32IfBE(...) never mutates caller nonce bytes in place.
-    if (!isLE || !isAligned32(nonce)) toClean.push((nonce = copyBytes(nonce)));
+    // The core reads the nonce for every block. Keep those words aligned and independent
+    // of writes to an overlapping output or byte swaps on big-endian platforms.
+    if (!isLE || !isAligned32(nonce) || (hasOutput && overlapBytes(nonce, output)))
+      toClean.push((nonce = copyBytes(nonce)));
 
     let k32 = u32(k);
     // hsalsa & hchacha: handle extended nonce
@@ -339,6 +359,37 @@ export function createCipher(core: TArg<CipherCoreFn>, opts: TArg<CipherOpts>): 
   };
 }
 
+/**
+ * Allocates or validates output before an ARX AEAD writes to it.
+ * @param length - Required workspace length, including any scratch prefix.
+ * @param output - Optional caller-owned destination.
+ * @param key - Key used by the stream cipher.
+ * @param nonce - Nonce used by the stream cipher.
+ * @param AAD - Associated data when authentication reads it after the first write.
+ * @returns The workspace for this operation.
+ * @throws If the destination overlaps an input still in use. {@link RangeError}
+ * @example
+ * Allocate space for a 16-byte ciphertext and a 16-byte tag.
+ * ```ts
+ * import { _getPoly1305Output } from '@noble/ciphers/_arx.js';
+ * const out = _getPoly1305Output(32, undefined, new Uint8Array(32), new Uint8Array(12));
+ * ```
+ */
+export function _getPoly1305Output(
+  length: number,
+  output: TArg<Uint8Array | undefined>,
+  key: TArg<Uint8Array>,
+  nonce: TArg<Uint8Array>,
+  AAD?: TArg<Uint8Array>
+): TRet<Uint8Array> {
+  const out = getOutput(length, output, false);
+  if (output && (overlapBytes(out, key) || overlapBytes(out, nonce)))
+    throw new RangeError('output overlapping key or nonce is not supported');
+  if (output && AAD && overlapBytes(out, AAD))
+    throw new RangeError('output overlapping AAD is not supported');
+  return out;
+}
+
 /** Internal class which wraps chacha20 or chacha8 to create CSPRNG. */
 export class _XorStreamPRG implements PRG {
   readonly blockLen: number;
@@ -357,8 +408,10 @@ export class _XorStreamPRG implements PRG {
     blockLen: number,
     keyLen: number,
     nonceLen: number,
-    seed: TArg<Uint8Array>
+    seed: TArg<Uint8Array>,
+    personalization?: undefined
   ) {
+    if (isBytes(personalization)) throw new TypeError('personalization not supported');
     this.cipher = cipher;
     this.blockLen = blockLen;
     this.keyLen = keyLen;
@@ -382,8 +435,9 @@ export class _XorStreamPRG implements PRG {
     this.ctr = 0;
     this.pos = this.blockLen;
   }
-  addEntropy(seed: TArg<Uint8Array>): void {
+  addEntropy(seed: TArg<Uint8Array>, info?: undefined): void {
     if (this.destroyed) throw new Error('cannot use destroyed PRG');
+    if (isBytes(info)) throw new TypeError('info not supported');
     // Reject empty entropy before re-keying, otherwise a throwing call would still advance state.
     abytes(seed, undefined, 'seed');
     if (seed.length === 0) throw new Error('entropy required');
@@ -392,8 +446,9 @@ export class _XorStreamPRG implements PRG {
     this.state.set(this.randomBytes(this.state.length));
     this.reseed(seed);
   }
-  randomBytes(len: number): TRet<Uint8Array> {
+  randomBytes(len: number, info?: undefined): TRet<Uint8Array> {
     if (this.destroyed) throw new Error('cannot use destroyed PRG');
+    if (isBytes(info)) throw new TypeError('info not supported');
     anumber(len);
     if (len === 0) return new Uint8Array(0) as TRet<Uint8Array>;
     const avail = this.pos < this.blockLen ? this.blockLen - this.pos : 0;
@@ -496,12 +551,19 @@ export const createPRG = (
   keyLen: number,
   nonceLen: number
 ): TRet<XorPRG> => {
-  return ((seed: TArg<Uint8Array> = randomBytes(32)): TRet<_XorStreamPRG> =>
+  anumber(blockLen, 'blockLen');
+  anumber(keyLen, 'keyLen');
+  anumber(nonceLen, 'nonceLen');
+  return ((
+    seed: TArg<Uint8Array> = randomBytes(32),
+    personalization?: undefined
+  ): TRet<_XorStreamPRG> =>
     new _XorStreamPRG(
       cipher,
       blockLen,
       keyLen,
       nonceLen,
-      seed
+      seed,
+      personalization
     ) as TRet<_XorStreamPRG>) as TRet<XorPRG>;
 };

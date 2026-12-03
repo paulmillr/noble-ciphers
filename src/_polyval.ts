@@ -15,6 +15,7 @@
 import {
   abytes,
   aexists,
+  anumber,
   aoutput32,
   clean,
   copyBytes,
@@ -131,6 +132,8 @@ export class GHASH implements IHash2 {
   // We select bits per window adaptively based on expectedLength
   constructor(key: TArg<Uint8Array>, expectedLength?: number) {
     abytes(key, 16, 'key');
+    // Hint only sizes the table, so bytes or a coerced value here would be dropped without a trace.
+    if (expectedLength !== undefined) anumber(expectedLength, 'expectedLength');
     key = copyBytes(key);
     const kView = createView(key);
     let k0 = kView.getUint32(0, false);
@@ -281,13 +284,16 @@ export class GHASH implements IHash2 {
  */
 export class Polyval extends GHASH {
   constructor(key: TArg<Uint8Array>, expectedLength?: number) {
-    abytes(key);
+    abytes(key, 16, 'key');
     // RFC 8452 Appendix A converts the POLYVAL key with
     // `mulX_GHASH(ByteReverse(H))`; copy first because `_toGHASHKey(...)`
     // mutates in place.
     const ghKey = _toGHASHKey(copyBytes(key));
-    super(ghKey, expectedLength);
-    clean(ghKey);
+    try {
+      super(ghKey, expectedLength);
+    } finally {
+      clean(ghKey);
+    }
   }
   update(data: TArg<Uint8Array>): this {
     aexists(this);

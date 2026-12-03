@@ -151,6 +151,8 @@ AES-128, AES-192 and AES-256 are selected dynamically, based on key length (16, 
 
 #### ff1: format-preserving encryption
 
+Pass the optional tweak to `FF1(radix, key, tweak)` or `BinaryFF1(key, tweak)`. Each instance uses that tweak for every encryption and decryption and returns its result in a new array.
+
 ```js
 import { FF1, BinaryFF1 } from '@noble/ciphers/ff1.js';
 import { randomBytes } from '@noble/ciphers/utils.js';
@@ -243,7 +245,8 @@ chacha.decrypt(buf, start); // decrypt into `start`
 ```
 
 xsalsa20poly1305 also supports this, but requires 32 additional bytes for encryption / decryption,
-due to its inner workings.
+due to its inner workings. The entire output buffer, including those scratch bytes, must be
+disjoint from the key and nonce.
 
 #### Randomness generation
 

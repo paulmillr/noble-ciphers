@@ -14,6 +14,38 @@ export function test(variant = 'noble', platform = { cbc, ctr, gcm, web }, { des
       ctr: { sync: ctr, async: web.ctr },
       gcm: { sync: gcm, async: web.gcm },
     };
+    it('owns the nonce (no reuse after caller mutation)', async () => {
+      const key = new Uint8Array(32).fill(1);
+      const msg = new Uint8Array(32).fill(3);
+      for (const fn of [web.gcm, web.cbc, web.ctr]) {
+        const nonce = new Uint8Array(fn.nonceLength).fill(2);
+        const exp = await fn(key, nonce.slice()).encrypt(msg);
+        const c1 = fn(key, nonce);
+        nonce[0] ^= 1;
+        eql(await c1.encrypt(msg), exp);
+      }
+    });
+    it('ignores Object.prototype pollution of WebCrypto params', async () => {
+      // WebCrypto reads dictionary members through the prototype chain: a polluted tagLength
+      // silently truncated GCM tags, and a polluted additionalData broke AAD-less calls.
+      const key = new Uint8Array(32).fill(1);
+      const iv = new Uint8Array(12).fill(2);
+      const msg = new Uint8Array(20).fill(3);
+      const exp = gcm(key, iv).encrypt(msg);
+      const proto = Object.prototype as any;
+      for (const [k, v] of [
+        ['tagLength', 32],
+        ['additionalData', [1, 2]],
+      ] as const) {
+        proto[k] = v;
+        try {
+          eql(await web.gcm(key, iv).encrypt(msg), exp, k);
+          eql(await web.gcm(key, iv).decrypt(exp), msg, k);
+        } finally {
+          delete proto[k];
+        }
+      }
+    });
     for (const name in ciphers) {
       const c = ciphers[name];
       it(name, async () => {
@@ -65,14 +97,23 @@ export function test(variant = 'noble', platform = { cbc, ctr, gcm, web }, { des
       const nonce = randomBytes(12);
       const msg = randomBytes(33);
       const c = web.gcm(key, nonce);
-      const ct = await c.encrypt(msg);
+      const pending = c.encrypt(msg);
+      throws(() => c.encrypt(null as any), TypeError);
+      throws(() => c.encrypt(msg), { code: 'ERR_CIPHER_ENCRYPT_TWICE' });
+      const ct = await pending;
       // Same instance cannot encrypt twice, matching sync wrapCipher semantics.
-      throws(() => c.encrypt(msg), /encrypt/);
+      throws(() => c.encrypt(msg), /cannot encrypt\(\) twice/);
       // Tag corruption must reject; the untouched ciphertext must still decrypt.
       const bad = ct.slice();
       bad[bad.length - 1] ^= 1;
-      await rejects(() => web.gcm(key, nonce).decrypt(bad));
-      eql(await web.gcm(key, nonce).decrypt(ct), msg);
+      await rejects(() => c.decrypt(bad));
+      eql(await c.decrypt(ct), msg);
+    });
+    it('backend key rejection consumes the encryption attempt', async () => {
+      const c = web.gcm(new Uint8Array(15), new Uint8Array(12));
+      const msg = Uint8Array.of(1);
+      await rejects(c.encrypt(msg));
+      throws(() => c.encrypt(msg), { code: 'ERR_CIPHER_ENCRYPT_TWICE' });
     });
     it('gcm rejects falsy non-byte AAD', () => {
       const key = randomBytes(32);
@@ -92,6 +133,36 @@ export function test(variant = 'noble', platform = { cbc, ctr, gcm, web }, { des
       const aad = randomBytes(16);
       throws(() => (web.cbc as any)(key, nonce, aad));
       throws(() => (web.ctr as any)(key, nonce, aad));
+      for (const fn of [web.cbc, web.ctr])
+        throws(() => (fn as any)(key, nonce, undefined, aad), {
+          name: 'TypeError',
+          message: /AAD not supported/,
+        });
+      for (const first of [aad, undefined])
+        throws(() => (web.gcm as any)(key, nonce, first, aad), {
+          name: 'TypeError',
+          message: /AAD expected as a single argument/,
+        });
+    });
+    it('rejects invalid data and caller-supplied output before starting WebCrypto', async () => {
+      const key = randomBytes(32);
+      const msg = Uint8Array.of(1, 2, 3);
+      for (const fn of [web.cbc, web.ctr, web.gcm]) {
+        const cipher = fn(key, randomBytes(fn.nonceLength));
+        const output = msg.slice();
+        throws(() => cipher.encrypt(null as any), TypeError);
+        throws(() => (cipher as any).encrypt(output, output), {
+          name: 'TypeError',
+          message: /cipher output not supported/,
+        });
+        const sealed = await cipher.encrypt(msg);
+        throws(() => (cipher as any).decrypt(sealed, output), {
+          name: 'TypeError',
+          message: /cipher output not supported/,
+        });
+        eql(output, msg);
+        eql(await cipher.decrypt(sealed), msg);
+      }
     });
     it('snapshots key and crypt params, but not payload, before awaiting key import', async () => {
       const originalCrypto = Object.getOwnPropertyDescriptor(globalThis, 'crypto');

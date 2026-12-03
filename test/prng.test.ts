@@ -1,5 +1,6 @@
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual as eql, throws } from 'node:assert';
+import { Buffer } from 'node:buffer';
 import { rngAesCtrDrbg128, rngAesCtrDrbg256 } from '../src/aes.ts';
 import { rngChacha20, rngChacha8 } from '../src/chacha.ts';
 import { hexToBytes } from '../src/utils.ts';
@@ -134,6 +135,58 @@ describe('PRNG', () => {
     throws(() => drbg256.randomBytes(16, new Uint8Array(49)));
     throws(() => drbg256.addEntropy(new Uint8Array(48), new Uint8Array(49)));
   });
+  it('AES preserves Buffer entropy when instantiating and reseeding', () => {
+    for (const [create, len] of [
+      [rngAesCtrDrbg128, 32],
+      [rngAesCtrDrbg256, 48],
+    ] as const) {
+      const expected = Uint8Array.from({ length: len }, (_, i) => i + 1);
+      const seed = Buffer.from(expected);
+      const info = Uint8Array.of(0xff);
+      const reference = create(expected, info);
+      const drbg = create(seed, info);
+      eql(Uint8Array.from(seed), expected);
+      eql(drbg.randomBytes(17), reference.randomBytes(17));
+      drbg.addEntropy(seed, info);
+      reference.addEntropy(expected, info);
+      eql(Uint8Array.from(seed), expected);
+      eql(drbg.randomBytes(17), reference.randomBytes(17));
+    }
+  });
+  it('AES treats empty additional input as absent', () => {
+    // NIST CAVP CTR_DRBG.rsp, AES-128 no df, no reseed, AdditionalInputLen = 0, COUNT = 0.
+    const seed = hexToBytes('ce50f33da5d4c1d3d4004eb35244b7f2cd7f2e5076fbf6780a7ff634b249a5fc');
+    const returnedBits = hexToBytes(
+      '6545c0529d372443b392ceb3ae3a99a30f963eaf313280f1d1a1e87f9db373d3' +
+        '61e75d18018266499cccd64d9bbb8de0185f213383080faddec46bae1f784e5a'
+    );
+    for (const info of [undefined, new Uint8Array(0)]) {
+      const drbg = rngAesCtrDrbg128(seed);
+      drbg.randomBytes(64, info);
+      eql(drbg.randomBytes(64, info), returnedBits);
+    }
+  });
+  it('AES DRBG info/personalization accepts only undefined or Uint8Array', () => {
+    for (const [create, len] of [
+      [rngAesCtrDrbg128, 32],
+      [rngAesCtrDrbg256, 48],
+    ] as const) {
+      const seed = new Uint8Array(len).fill(7);
+      const reference = create(seed);
+      const drbg = create(seed, new Uint8Array(0));
+      for (const bad of [null, 0, '', false, 'x', [], {}]) {
+        throws(() => (create as any)(seed, bad), TypeError);
+        throws(() => drbg.randomBytes(16, bad as any), TypeError);
+        throws(() => drbg.addEntropy(seed, bad as any), TypeError);
+      }
+      // Rejected calls do not change state; empty Uint8Array keeps "no additional input" output.
+      eql(drbg.randomBytes(32, new Uint8Array(0)), reference.randomBytes(32));
+      drbg.addEntropy(seed, new Uint8Array(0));
+      reference.addEntropy(seed);
+      eql(drbg.randomBytes(32), reference.randomBytes(32));
+      throws(() => drbg.randomBytes(16, new Uint8Array(len + 17)), RangeError);
+    }
+  });
   it('AES permits a generate call when reseed_counter equals 2^48', () => {
     const drbg = rngAesCtrDrbg128(new Uint8Array(32)) as ReturnType<typeof rngAesCtrDrbg128> & {
       reseedCnt: number;
@@ -143,7 +196,22 @@ describe('PRNG', () => {
   });
   it('AES rejects generate requests above 2^19 bits', () => {
     const drbg = rngAesCtrDrbg128(new Uint8Array(32));
-    throws(() => drbg.randomBytes(65537));
+    throws(() => drbg.randomBytes(65537), RangeError);
+  });
+  it('randomBytes requires a non-negative safe integer length', () => {
+    const generators = [
+      rngChacha20(Uint8Array.from({ length: 40 }, (_, i) => i + 1)),
+      rngChacha8(Uint8Array.from({ length: 44 }, (_, i) => i + 1)),
+      rngAesCtrDrbg128(Uint8Array.from({ length: 32 }, (_, i) => i + 1)),
+      rngAesCtrDrbg256(Uint8Array.from({ length: 48 }, (_, i) => i + 1)),
+    ];
+    for (const prg of generators) {
+      for (const bad of ['8', null, undefined, 8n, true])
+        throws(() => prg.randomBytes(bad as any), TypeError);
+      for (const bad of [-1, 1.5, NaN, Infinity, 2 ** 53])
+        throws(() => prg.randomBytes(bad), RangeError);
+      eql(prg.randomBytes(0).length, 0);
+    }
   });
   // Compatible with: https://github.com/libtom/libtomcrypt/blob/develop/src/prngs/chacha20.c
   // Features:
@@ -214,8 +282,33 @@ describe('PRNG', () => {
       throws(() => prg.addEntropy(new Uint8Array(31)), /expected Uint8Array of length 32/)
     );
     expectRejectedAddEntropyStable(createAes256, (prg) =>
-      throws(() => prg.addEntropy(new Uint8Array(48), new Uint8Array(49)), /info length is too big/)
+      throws(() => prg.addEntropy(new Uint8Array(48), new Uint8Array(49)), {
+        name: 'RangeError',
+        message: /info length is too big/,
+      })
     );
+  });
+  it('ChaCha rejects personalization and additional input before changing state', () => {
+    const seed = Uint8Array.of(1, 2, 3, 4);
+    for (const create of [rngChacha8, rngChacha20]) {
+      const [reference] = [seed].map(create);
+      const prg = create(seed);
+      for (const info of [new Uint8Array(0), Uint8Array.of(1)]) {
+        throws(() => (create as any)(seed, info), {
+          name: 'TypeError',
+          message: /personalization not supported/,
+        });
+        throws(() => (prg as any).addEntropy(seed, info), {
+          name: 'TypeError',
+          message: /info not supported/,
+        });
+        throws(() => (prg as any).randomBytes(8, info), {
+          name: 'TypeError',
+          message: /info not supported/,
+        });
+      }
+      eql(prg.randomBytes(64), reference.randomBytes(64));
+    }
   });
   it('clean destroys ChaCha generators', () => {
     const generators = [

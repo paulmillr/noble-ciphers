@@ -10,6 +10,7 @@ import {
   anumber,
   bytesToNumberBE,
   clean,
+  isBytes,
   numberToBytesBE,
   type Cipher,
   type TArg,
@@ -35,10 +36,38 @@ function mod(a: any, b: any): number | bigint {
   return result >= 0 ? result : b + result;
 }
 
-function NUMradix(radix: number, data: number[]): bigint {
-  let res = BigInt(0);
-  for (let i of data) res = res * BigInt(radix) + BigInt(i);
-  return res;
+// Convert long numeral strings in halves so each BigInt operation works on similarly sized
+// operands. A digit-at-a-time loop over the entire half-block takes quadratic time.
+const RADIX_LEAF = 64;
+
+function NUMradix(base: bigint, data: number[], start = 0, end = data.length): bigint {
+  if (end - start <= RADIX_LEAF) {
+    let value = BigInt(0);
+    for (let i = start; i < end; i++) value = value * base + BigInt(data[i]);
+    return value;
+  }
+  const mid = Math.floor((start + end) / 2);
+  const power = base ** BigInt(end - mid);
+  return NUMradix(base, data, start, mid) * power + NUMradix(base, data, mid, end);
+}
+
+function STRradix(base: bigint, length: number, value: bigint): number[] {
+  const digits = new Array<number>(length);
+  function write(value: bigint, start: number, end: number) {
+    if (end - start <= RADIX_LEAF) {
+      for (let i = end - 1; i >= start; i--) {
+        digits[i] = Number(value % base);
+        value /= base;
+      }
+      return;
+    }
+    const mid = Math.floor((start + end) / 2);
+    const power = base ** BigInt(end - mid);
+    write(value / power, start, mid);
+    write(value % power, mid, end);
+  }
+  write(value, 0, length);
+  return digits;
 }
 
 type IntInterval = { min: bigint; max: bigint; shift: number };
@@ -111,6 +140,10 @@ function getRound(radix: number, key: TArg<Uint8Array>, tweak: TArg<Uint8Array>,
     throw new Error('Invalid radix: 2 ≤ minlen ≤ maxlen < 2**32');
   if (!Array.isArray(x)) throw new Error('invalid X');
   if (x.length < minLen || x.length > maxLen) throw new Error('X is outside minLen..maxLen bounds');
+  // P encodes t in four bytes. Use the same length for Q even with a growable backing buffer.
+  const t = tweak.length;
+  if (t > maxLen) throw new RangeError('tweak should be less than 4gb');
+  const tweakBytes = new Uint8Array(tweak.buffer, tweak.byteOffset, t);
   // SP 800-38G defines FF1 over numeral strings in base `radix`; out-of-range digits must fail
   // before NUMradix(...) or round splitting can reinterpret them as a different numeral string.
   for (const i of x) {
@@ -121,24 +154,25 @@ function getRound(radix: number, key: TArg<Uint8Array>, tweak: TArg<Uint8Array>,
   const v = x.length - u;
   const b = getFF1RadixBytes(radix, v);
   const d = 4 * Math.ceil(b / 4) + 4;
-  const padding = mod(-tweak.length - b - 1, 16);
+  const padding = mod(-t - b - 1, 16);
   // P = [1]1 || [2]1 || [1]1 || [radix]3 || [10]1 || [u mod 256]1 || [n]4 || [t]4.
   const P = Uint8Array.from([1, 2, 1, 0, 0, 0, 10, u, 0, 0, 0, 0, 0, 0, 0, 0]);
   const view = new DataView(P.buffer);
   // The radix guard above keeps [radix]3's high byte zero, so a 16-bit write is enough.
   view.setUint16(4, radix, false);
   view.setUint32(8, x.length, false);
-  view.setUint32(12, tweak.length, false);
+  view.setUint32(12, t, false);
   // Q = T || [0](−t−b−1) mod 16 || [i]1 || [NUMradix(B)]b.
-  const PQ = new Uint8Array(P.length + tweak.length + padding + 1 + b);
+  const PQ = new Uint8Array(P.length + t + padding + 1 + b);
   PQ.set(P);
   clean(P);
-  PQ.set(tweak, P.length);
+  PQ.set(tweakBytes, P.length);
   const xk = expandKeyLE(key);
+  const base = BigInt(radix);
   const round = (A: number[], B: number[], i: number, decrypt = false) => {
     // Q = ... || [i]1 || [NUMradix(B)]b.
     PQ[PQ.length - b - 1] = i;
-    if (b) PQ.set(numberToBytesBE(NUMradix(radix, B), b), PQ.length - b);
+    if (b) PQ.set(numberToBytesBE(NUMradix(base, B), b), PQ.length - b);
     // NIST SP 800-38G Algorithm 6 PRF: Y_j = CIPH_K(Y_(j-1) xor X_j) starting from Y_0 = 0^128.
     let r = new Uint8Array(16);
     for (let j = 0; j < PQ.length / BLOCK_LEN; j++) {
@@ -157,10 +191,8 @@ function getRound(radix: number, key: TArg<Uint8Array>, tweak: TArg<Uint8Array>,
     s.fill(0);
     if (decrypt) y = -y;
     const m = i % 2 === 0 ? u : v;
-    let c = mod(NUMradix(radix, A) + y, BigInt(radix) ** BigInt(m));
-    // STR(radix, m, c)
-    const C = Array(m).fill(0);
-    for (let i = 0; i < m; i++, c /= BigInt(radix)) C[m - 1 - i] = Number(c % BigInt(radix));
+    const c = mod(NUMradix(base, A) + y, base ** BigInt(m));
+    const C = STRradix(base, m, c);
     A.fill(0);
     A = B;
     B = C;
@@ -173,6 +205,11 @@ function getRound(radix: number, key: TArg<Uint8Array>, tweak: TArg<Uint8Array>,
 }
 
 const EMPTY_BUF = /* @__PURE__ */ Uint8Array.of();
+
+function checkFF1Args(extra: unknown[]): void {
+  if (extra.some(isBytes))
+    throw new TypeError('pass the tweak to the FF1 constructor; cipher output not supported');
+}
 
 /**
  * FPE-FF1 format-preserving encryption.
@@ -203,7 +240,8 @@ export function FF1(
   // after construction changes later encrypt/decrypt outputs.
   const PQ = getRound.bind(null, radix, key, tweak);
   return {
-    encrypt(x: number[]): number[] {
+    encrypt(x: number[], ...extra: []): number[] {
+      checkFF1Args(extra);
       const { u, round, destroy } = PQ(x);
       let [A, B] = [x.slice(0, u), x.slice(u)];
       for (let i = 0; i < 10; i++) [A, B] = round(A, B, i);
@@ -213,7 +251,8 @@ export function FF1(
       B.fill(0);
       return res;
     },
-    decrypt(x: number[]): number[] {
+    decrypt(x: number[], ...extra: []): number[] {
+      checkFF1Args(extra);
       const { u, round, destroy } = PQ(x);
       // The FF1.Decrypt algorithm is similar to the FF1.Encrypt algorithm;
       // the differences are in Step 6, where:
@@ -273,7 +312,8 @@ export function BinaryFF1(
 ): TRet<Cipher> {
   const ff1 = FF1(2, key, tweak);
   return {
-    encrypt: (x: TArg<Uint8Array> | number[]): TRet<Uint8Array> => {
+    encrypt: (x: TArg<Uint8Array> | number[], ...extra: []): TRet<Uint8Array> => {
+      checkFF1Args(extra);
       if (Array.isArray(x)) {
         aarray<number>(x, 'x', (elm, title) => {
           anumber(elm, title);
@@ -284,7 +324,8 @@ export function BinaryFF1(
       }
       return binLE.decode(ff1.encrypt(binLE.encode(x))) as TRet<Uint8Array>;
     },
-    decrypt: (x: TArg<Uint8Array> | number[]): TRet<Uint8Array> => {
+    decrypt: (x: TArg<Uint8Array> | number[], ...extra: []): TRet<Uint8Array> => {
+      checkFF1Args(extra);
       if (Array.isArray(x)) {
         aarray<number>(x, 'x', (elm, title) => {
           anumber(elm, title);

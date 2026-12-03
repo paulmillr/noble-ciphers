@@ -1,5 +1,5 @@
 import { describe, it } from '@paulmillr/jsbt/test.js';
-import { deepStrictEqual as eql } from 'node:assert';
+import { deepStrictEqual as eql, throws } from 'node:assert';
 import { pathToFileURL } from 'node:url';
 import { _toGHASHKey, ghash, Polyval, polyval } from '../src/_polyval.ts';
 import * as utils from '../src/utils.ts';
@@ -136,6 +136,18 @@ export function test(
             eql(hex.encode(h.update(msg).digest()), ref, `len=${len} hint=${hint}`);
           }
         }
+      }
+    });
+
+    it('expectedLength rejects non-length values', () => {
+      // The hint only selects the precompute window, so a Uint8Array or coerced value would be
+      // silently dropped from the tag instead of surfacing as a wrong digest.
+      const key = hex.decode('25629347589242761d31f826ba4b757b');
+      for (const fn of [ghash, polyval]) {
+        for (const hint of [undefined, 0, 1, 1024, 65537]) fn.create(key, hint).destroy();
+        for (const hint of [new Uint8Array(16), '70000', [70000], 70000n, true, null, {}])
+          throws(() => fn.create(key, hint as any), TypeError);
+        for (const hint of [-1, 1.5, NaN, Infinity]) throws(() => fn.create(key, hint), RangeError);
       }
     });
 

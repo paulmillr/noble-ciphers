@@ -8,7 +8,9 @@
 import {
   abytes,
   anumber,
+  _checkExtraAAD,
   clean,
+  _consumeEncryption,
   copyBytes,
   type AsyncCipher,
   type TArg,
@@ -38,7 +40,9 @@ type WebcryptoUtils = {
 
 const BUFFER_SOURCE_PARAMS = ['iv', 'counter', 'additionalData'] as const;
 function snapshotCryptParams(cryptParams: any): TRet<{ params: any; buffers: Uint8Array[] }> {
-  const params = { ...cryptParams };
+  // Null prototype: WebCrypto reads dictionary members through the prototype chain, so on a plain
+  // object a polluted Object.prototype.tagLength = 32 would silently truncate AES-GCM tags.
+  const params = Object.assign(Object.create(null), cryptParams);
   const buffers = [];
   for (const name of BUFFER_SOURCE_PARAMS) {
     if (params[name] === undefined) continue;
@@ -136,34 +140,40 @@ function generate(
   const res = (
     key: TArg<Uint8Array>,
     nonce: TArg<Uint8Array>,
-    AAD?: TArg<Uint8Array>
+    AAD?: TArg<Uint8Array>,
+    ...extra: []
   ): TRet<AsyncCipher> => {
     abytes(key, undefined, 'key');
     abytes(nonce, undefined, 'nonce');
     // Reject falsy non-byte AAD locally; otherwise false/0/''/null silently become "no AAD".
     if (AAD !== undefined) {
-      if (!withAAD) throw new Error('AAD not supported');
+      if (!withAAD) throw new TypeError('AAD not supported');
       abytes(AAD, undefined, 'AAD');
     }
+    _checkExtraAAD(extra, withAAD);
     // Only GCM consumes AAD. CBC/CTR wrappers are typed without it; any runtime
     // third argument is outside their API and is not passed to WebCrypto params.
     // Exact nonce-length enforcement and WebCrypto-specific AAD normalization are
     // delegated to the backend; locally we only require byte-array inputs here.
-    // Keep caller key/nonce/AAD by reference; mutating them after
-    // construction changes later operations.
+    // Own the nonce so later caller mutation cannot make two instances share one (nonce reuse).
+    // Key and AAD stay borrowed by reference; mutating them changes later operations.
     const keyParams = { name: algo, length: key.length * 8 };
-    const cryptParams = getCryptParams(algo, nonce, AAD);
+    const cryptParams = getCryptParams(algo, copyBytes(nonce), AAD);
     let consumed = false;
     return {
       // keyLength,
-      encrypt(plaintext: TArg<Uint8Array>): Promise<TRet<Uint8Array>> {
+      encrypt(plaintext: TArg<Uint8Array>, output: unknown = undefined): Promise<TRet<Uint8Array>> {
         abytes(plaintext, undefined, 'data');
-        if (consumed) throw new Error('cannot encrypt() twice with same key + nonce');
-        consumed = true;
+        if (output !== undefined) throw new TypeError('cipher output not supported');
+        consumed = _consumeEncryption(consumed);
         return utils.encrypt(key, keyParams, cryptParams, plaintext);
       },
-      decrypt(ciphertext: TArg<Uint8Array>): Promise<TRet<Uint8Array>> {
+      decrypt(
+        ciphertext: TArg<Uint8Array>,
+        output: unknown = undefined
+      ): Promise<TRet<Uint8Array>> {
         abytes(ciphertext, undefined, 'data');
+        if (output !== undefined) throw new TypeError('cipher output not supported');
         return utils.decrypt(key, keyParams, cryptParams, ciphertext);
       },
     } as TRet<AsyncCipher>;

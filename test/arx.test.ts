@@ -2,9 +2,12 @@ import { describe, it } from '@paulmillr/jsbt/test.js';
 import { base64 } from '@scure/base';
 import { deepStrictEqual as eql, throws } from 'node:assert';
 import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { createCipher, createPRG } from '../src/_arx.ts';
 import { poly1305 } from '../src/_poly1305.ts';
 import {
   __TESTS,
+  _poly1305_aead,
   chacha12,
   chacha20,
   chacha20orig,
@@ -120,6 +123,14 @@ export function test(
         );
         hsalsa(sigma, u32(key), u32(src), u32(dst));
         eql(hex.encode(dst), good);
+        // Output may start on the nonce words or on the key words.
+        const overNonce = new Uint8Array(32);
+        overNonce.set(src);
+        hsalsa(sigma, u32(key), u32(overNonce.subarray(0, 16)), u32(overNonce));
+        eql(hex.encode(overNonce), good);
+        const overKey = key.slice();
+        hsalsa(sigma, u32(overKey), u32(src), u32(overKey));
+        eql(hex.encode(overKey), good);
       });
     }
     it('salsaCore_small matches salsaCore', () => {
@@ -232,6 +243,14 @@ export function test(
         const subkey = new Uint8Array(32);
         hchacha(sigma, u32(key), u32(nonce.subarray(0, 16)), u32(subkey));
         eql(hex.encode(subkey), good);
+        // Output may start on the nonce words or on the key words.
+        const overNonce = new Uint8Array(32);
+        overNonce.set(nonce);
+        hchacha(sigma, u32(key), u32(overNonce.subarray(0, 16)), u32(overNonce));
+        eql(hex.encode(overNonce), good);
+        const overKey = key.slice();
+        hchacha(sigma, u32(overKey), u32(nonce), u32(overKey));
+        eql(hex.encode(overKey), good);
       });
     }
 
@@ -308,7 +327,7 @@ export function test(
         );
       }
     });
-    it('raw stream ciphers reject output that overlaps unread input', () => {
+    it('raw stream ciphers handle overlapping nonce, data and output views', () => {
       const message = Uint8Array.from({ length: 128 }, (_, i) => i);
       const cases = [
         { fn: chacha8, key: new Uint8Array(32), nonce: new Uint8Array(12) },
@@ -322,6 +341,18 @@ export function test(
       for (const { fn, key, nonce } of cases) {
         const expected = fn(key, nonce, message);
 
+        // Decrypting nonce || data into the packet front overwrites the nonce in block one.
+        for (const offset of [0, 1]) {
+          const packet = new Uint8Array(offset + nonce.length + message.length).subarray(offset);
+          packet.set(nonce);
+          packet.set(message, nonce.length);
+          const output = packet.subarray(0, message.length);
+          eql(
+            fn(key, packet.subarray(0, nonce.length), packet.subarray(nonce.length), output),
+            expected
+          );
+        }
+
         // Exact in-place operation remains supported.
         const inPlace = message.slice();
         eql(fn(key, nonce, inPlace, inPlace), expected);
@@ -332,7 +363,10 @@ export function test(
           const input = forward.subarray(0, message.length);
           const output = forward.subarray(shift);
           const before = forward.slice();
-          throws(() => fn(key, nonce, input, output), /complex overlap/);
+          throws(() => fn(key, nonce, input, output), {
+            name: 'RangeError',
+            message: /complex overlap/,
+          });
           eql(forward, before);
 
           // Output-before-input overlap cannot overwrite bytes that have not been read yet.
@@ -344,6 +378,243 @@ export function test(
           );
         }
       }
+    });
+  });
+
+  it('Poly1305 ciphers leave output untouched on invalid or detached keys; own their nonce', () => {
+    const msg = Uint8Array.of(1, 2, 3, 4);
+    for (const fn of [chacha20poly1305, xchacha20poly1305, xsalsa20poly1305]) {
+      const out = new Uint8Array(msg.length + (fn === xsalsa20poly1305 ? 32 : 16)).fill(0xa5);
+      const before = out.slice();
+      for (const size of [0, 16, 31, 33]) {
+        const nonce = new Uint8Array(fn.nonceLength);
+        throws(() => fn(new Uint8Array(size), nonce).encrypt(msg, out), /arx key/);
+        eql(out, before);
+      }
+      {
+        const key = new Uint8Array(32);
+        const cipher = fn(key, new Uint8Array(fn.nonceLength));
+        structuredClone(key.buffer, { transfer: [key.buffer] });
+        throws(() => cipher.encrypt(msg, out));
+        eql(out, before);
+      }
+      {
+        // The cipher copied the nonce at construction: detaching the caller's buffer is harmless.
+        const key = new Uint8Array(32);
+        const nonce = new Uint8Array(fn.nonceLength);
+        const cipher = fn(key, nonce);
+        structuredClone(nonce.buffer, { transfer: [nonce.buffer] });
+        eql(cipher.encrypt(msg), fn(key, new Uint8Array(fn.nonceLength)).encrypt(msg));
+      }
+    }
+    // Custom streams retain their own key and nonce length contracts.
+    const custom = _poly1305_aead(chacha20orig)(new Uint8Array(16), new Uint8Array(8));
+    eql(custom.decrypt(custom.encrypt(msg)), msg);
+  });
+
+  it('Poly1305 AEAD uses one AAD length per call with growable buffers', () => {
+    const key = new Uint8Array(32).fill(1);
+    const nonce = new Uint8Array(12).fill(2);
+    const msg = Uint8Array.of(9, 8, 7);
+    const exp = chacha20poly1305(key, nonce, Uint8Array.of(1, 2, 3, 4)).encrypt(msg);
+    const rab = new (ArrayBuffer as any)(4, { maxByteLength: 16 });
+    const aad = new Uint8Array(rab); // length-tracking view
+    aad.set([1, 2, 3, 4]);
+    // Grow AAD between startTag (MAC of AAD bytes) and finishTag (len(AAD) block).
+    const growing = ((k: any, n: any, d: any, o: any, counter?: number) => {
+      const res = chacha20(k, n, d, o, counter);
+      if (counter === 1) rab.resize(8);
+      return res;
+    }) as typeof chacha20;
+    eql(_poly1305_aead(growing)(key, nonce, aad).encrypt(msg), exp);
+  });
+
+  it('Poly1305 ciphers reject outputs overlapping borrowed keys; nonce buffers are copied', () => {
+    const msg = Uint8Array.from({ length: 128 }, (_, i) => i);
+    for (const fn of [chacha20poly1305, xchacha20poly1305, xsalsa20poly1305]) {
+      const key = new Uint8Array(32).fill(1);
+      const nonce = new Uint8Array(fn.nonceLength).fill(2);
+      const sealed = fn(key, nonce).encrypt(msg);
+      for (const method of ['encrypt', 'decrypt'] as const) {
+        const input = method === 'encrypt' ? msg : sealed;
+        const outLen =
+          fn === xsalsa20poly1305
+            ? input.length + 32
+            : method === 'encrypt'
+              ? sealed.length
+              : msg.length;
+        for (const param of ['key', 'nonce']) {
+          const out = new Uint8Array(outLen).fill(0xa5);
+          const sharedKey = param === 'key' ? out.subarray(0, key.length) : key;
+          const sharedNonce = param === 'nonce' ? out.subarray(0, nonce.length) : nonce;
+          sharedKey.set(key);
+          sharedNonce.set(nonce);
+          const before = out.slice();
+          if (param === 'key') {
+            throws(() => fn(sharedKey, sharedNonce)[method](input, out), {
+              name: 'RangeError',
+              message: /output overlapping/,
+            });
+            eql(out, before);
+          } else {
+            // The cipher owns a nonce copy, so the caller's nonce bytes may be overwritten.
+            const exp = fn(key, nonce)[method](input);
+            eql(fn(sharedKey, sharedNonce)[method](input, out).subarray(0, exp.length), exp);
+          }
+        }
+      }
+    }
+  });
+
+  it('secretbox output may overlap the caller nonce buffer (nonce is copied)', () => {
+    const msg = Uint8Array.of(1, 2, 3);
+    const packet = new Uint8Array(24 + 16 + msg.length).fill(0xa5);
+    const key = new Uint8Array(32);
+    const exp = secretbox(key, packet.slice(0, 24)).seal(msg);
+    const box = secretbox(key, packet.subarray(0, 24));
+    const sealed = box.seal(msg, packet.subarray(8));
+    eql(sealed.subarray(0, exp.length), exp);
+  });
+
+  it('ChaCha-Poly1305 can reuse AAD storage after authenticating on decrypt', () => {
+    for (const fn of [chacha20poly1305, xchacha20poly1305]) {
+      const key = new Uint8Array(32);
+      const nonce = new Uint8Array(fn.nonceLength);
+      const msg = Uint8Array.of(1, 2, 3, 4);
+      const out = new Uint8Array(msg.length + 16).fill(0xff);
+      const aad = out.subarray(1, 3);
+      const sealed = fn(key, nonce, aad).encrypt(msg);
+      const before = out.slice();
+      throws(() => fn(key, nonce, aad).encrypt(msg, out), {
+        name: 'RangeError',
+        message: /output overlapping/,
+      });
+      eql(out, before);
+      eql(fn(key, nonce, aad).decrypt(sealed, out.subarray(0, msg.length)), msg);
+    }
+  });
+
+  it('secretbox exposes the encryption reuse error and keeps open available', () => {
+    const box = secretbox(new Uint8Array(32), new Uint8Array(24));
+    const { seal, open } = box;
+    const msg = Uint8Array.of(1, 2, 3);
+    const sealed = seal(msg);
+    throws(
+      () => box.seal(null as any),
+      (error: unknown) => {
+        if (!(error instanceof Error)) return false;
+        eql(error.constructor, Error);
+        eql(error.message, 'cannot encrypt() twice with same key + nonce');
+        const code = Object.getOwnPropertyDescriptor(error, 'code');
+        eql(code?.value, 'ERR_CIPHER_ENCRYPT_TWICE');
+        eql(code?.enumerable, false);
+        return true;
+      }
+    );
+    eql(open(sealed), msg);
+  });
+  it('createCipher options: undefined means default, other non-booleans throw', () => {
+    const core = __TESTS.chachaCore;
+    const key = new Uint8Array(32).fill(1);
+    const nonce = new Uint8Array(12).fill(2);
+    const data = new Uint8Array(70).fill(3);
+    const opts = { counterRight: false, counterLength: 4, allowShortKeys: false, rounds: 20 };
+    const ref = chacha20(key, nonce, data);
+    eql(createCipher(core, opts)(key, nonce, data), ref);
+    for (const k of ['counterRight', 'allowShortKeys']) {
+      eql(createCipher(core, { ...opts, [k]: undefined })(key, nonce, data), ref);
+      for (const bad of [null, 0, 1, 'false'])
+        throws(() => createCipher(core, { ...opts, [k]: bad as any }), TypeError);
+    }
+    throws(() => createCipher(core, { ...opts, rounds: null as any }), TypeError);
+    for (const bad of [null, 1, 'x']) throws(() => createCipher(core, bad as any), TypeError);
+  });
+  it('createCipher options: own properties only, Object.prototype pollution ignored', () => {
+    const core = __TESTS.chachaCore;
+    const key = new Uint8Array(32).fill(1);
+    const nonce = new Uint8Array(12).fill(2);
+    const data = new Uint8Array(70).fill(3);
+    const ref = chacha20(key, nonce, data);
+    const run = (o: any, k = key) => createCipher(core, o)(k, nonce, data);
+    const proto = Object.prototype as any;
+    // (a) Object.prototype pollution of real option keys is ignored, never consumed.
+    const polluted: [string, unknown][] = [
+      ['rounds', 8],
+      ['counterRight', true],
+      ['allowShortKeys', true],
+      ['extendNonceFn', true],
+    ];
+    for (const [k, v] of polluted) {
+      proto[k] = v;
+      try {
+        eql(run({ counterLength: 4 }), ref);
+        throws(() => run({ counterLength: 4 }, new Uint8Array(16)), RangeError);
+      } finally {
+        delete proto[k];
+      }
+    }
+    // (b) Inherited from anything else -> TypeError.
+    throws(() => run(Object.create({ counterLength: 4 })), {
+      name: 'TypeError',
+      message: /"counterLength" option must be an own property/,
+    });
+    const inherited = Object.create({ rounds: 20 });
+    inherited.counterLength = 4;
+    throws(() => run(inherited), TypeError);
+    class Getter {
+      counterLength = 4;
+      get rounds() {
+        return 20;
+      }
+    }
+    throws(() => run(new Getter()), TypeError);
+    // (c) Class instances with own fields work and values are honoured.
+    class Opts {
+      counterLength = 4;
+      rounds: number;
+      constructor(rounds: number) {
+        this.rounds = rounds;
+      }
+    }
+    eql(run(new Opts(20)), ref);
+    eql(run(new Opts(8)), run({ counterLength: 4, rounds: 8 }));
+    eql(run(new Opts(8)) === ref, false);
+    // (d) Cross-realm objects work.
+    eql(run(runInNewContext('({ counterLength: 4, rounds: 20 })')), ref);
+    // (e) Null-prototype objects work.
+    eql(run(Object.assign(Object.create(null), { counterLength: 4 })), ref);
+    // Own non-enumerable known keys are still own options.
+    eql(run(Object.defineProperty({}, 'counterLength', { value: 4 })), ref);
+    // An own "__proto__" key would inject inherited option values through Object.assign.
+    throws(() => run(JSON.parse('{"counterLength":4,"__proto__":{"rounds":8}}')), TypeError);
+    for (const bad of [null, 1, 'x', [], new Uint8Array(1)]) throws(() => run(bad), TypeError);
+    for (const bad of [null, 1, 'x'])
+      throws(() => run({ counterLength: 4, extendNonceFn: bad }), TypeError);
+  });
+  it('createPRG requires integer lengths', () => {
+    eql(typeof createPRG(chacha20orig, 64, 32, 8), 'function');
+    for (const bad of ['64', null, undefined, 64n]) {
+      throws(() => createPRG(chacha20orig, bad as any, 32, 8), TypeError);
+      throws(() => createPRG(chacha20orig, 64, bad as any, 8), TypeError);
+      throws(() => createPRG(chacha20orig, 64, 32, bad as any), TypeError);
+    }
+    for (const bad of [-1, 1.5, NaN, 2 ** 53]) {
+      throws(() => createPRG(chacha20orig, bad, 32, 8), RangeError);
+      throws(() => createPRG(chacha20orig, 64, bad, 8), RangeError);
+      throws(() => createPRG(chacha20orig, 64, 32, bad), RangeError);
+    }
+  });
+  it('secretbox rejects unexpected AAD', () => {
+    const key = new Uint8Array(32);
+    const nonce = new Uint8Array(24);
+    const aad = Uint8Array.of(1);
+    throws(() => (secretbox as any)(key, nonce, aad), {
+      name: 'TypeError',
+      message: /AAD not supported/,
+    });
+    throws(() => (secretbox as any)(key, nonce, undefined, aad), {
+      name: 'TypeError',
+      message: /AAD not supported/,
     });
   });
 

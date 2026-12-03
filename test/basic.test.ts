@@ -1,6 +1,7 @@
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual as eql, throws } from 'node:assert';
 import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { aeskw, aeskwp, cbc, cfb, ctr, ecb, gcm, gcmsiv } from '../src/aes.ts';
 import { chacha20poly1305, xchacha20poly1305 } from '../src/chacha.ts';
 import { xsalsa20poly1305 } from '../src/salsa.ts';
@@ -135,6 +136,21 @@ export function test(
             eql(nonce, copy.nonce);
           }
         });
+        if (opts.withNonce) {
+          it(`${k}: owns the nonce (no reuse after caller mutation)`, () => {
+            // `c1 = fn(k, n); n[0] ^= 1; c2 = fn(k, n)` must not make c1 use the mutated nonce.
+            const key = randomBytes(opts.keyLen);
+            const nonce = randomBytes(opts.fn.nonceLength);
+            const msg = new Uint8Array(opts.blockSize || 16).fill(7);
+            const exp = createCipher(opts, key, nonce.slice()).encrypt(msg);
+            const c1 = createCipher(opts, key, nonce);
+            nonce[0] ^= 1;
+            const c2 = createCipher(opts, key, nonce);
+            eql(c1.encrypt(msg), exp);
+            eql(c1.decrypt(exp), msg);
+            eql(c2.decrypt(c2.encrypt(msg)), msg);
+          });
+        }
         if (opts.blockSize) {
           it(`${k}: wrong blockSize`, () => {
             const { c } = initCipher(opts);
@@ -246,7 +262,15 @@ export function test(
               // managedNonce deliberately has no destination-buffer API because it prepends a
               // generated nonce. Still exercise the entry instead of silently skipping by arity.
               const sampleCopy = sample.slice();
+              throws(() => cipher.encrypt(sample, sample), {
+                name: 'TypeError',
+                message: /cipher output not supported/,
+              });
               const encrypted = cipher.encrypt(sample);
+              throws(() => cipher.decrypt(encrypted, sample), {
+                name: 'TypeError',
+                message: /cipher output not supported/,
+              });
               eql(sample, sampleCopy);
               eql(createCipher(opts, key, nonce, AAD).decrypt(encrypted), sample);
             } else {
@@ -520,6 +544,24 @@ export function test(
   describe(`input validation (${variant})`, () => {
     const INVALID_BYTE_ARRAYS = TYPE_TEST.bytes;
 
+    it('resizing the nonce buffer after construction cannot bypass length checks', () => {
+      const key = new Uint8Array(32).fill(1);
+      const msg = new Uint8Array(16).fill(2);
+      for (const [fn, len] of [
+        [gcm, 12],
+        [gcmsiv, 12],
+        [cbc, 16],
+        [cfb, 16],
+      ] as const) {
+        const rab = new (ArrayBuffer as any)(len, { maxByteLength: len });
+        const nonce = new Uint8Array(rab).fill(5); // length-tracking view
+        const exp = (fn as any)(key, nonce.slice()).encrypt(msg);
+        const c = (fn as any)(key, nonce);
+        rab.resize(0);
+        eql(c.encrypt(msg), exp, fn.name);
+      }
+    });
+
     it('advertise AAD support explicitly', () => {
       const meta = {
         xsalsa20poly1305: (xsalsa20poly1305 as any).withAAD,
@@ -552,8 +594,8 @@ export function test(
         }
       );
       const aad = new Uint8Array([3]);
-      cipher(new Uint8Array(1), new Uint8Array(1), aad);
-      eql(seen, [[aad]]);
+      cipher(new Uint8Array(1), new Uint8Array(1), aad, aad);
+      eql(seen, [[aad, aad]]);
       eql(cipher.withAAD, true);
     });
 
@@ -563,6 +605,87 @@ export function test(
       const aad = new Uint8Array(16);
       throws(() => (cbc as any)(key, nonce, { disablePadding: true }, aad));
       throws(() => (ecb as any)(key, { disablePadding: true }, aad));
+    });
+
+    it('single-AAD ciphers reject extra AAD', () => {
+      const key = new Uint8Array(32);
+      const aad = Uint8Array.of(1);
+      for (const fn of [gcm, gcmsiv, chacha20poly1305, xchacha20poly1305]) {
+        const nonce = new Uint8Array(fn.nonceLength);
+        for (const first of [aad, undefined]) {
+          throws(() => (fn as any)(key, nonce, first, aad), {
+            name: 'TypeError',
+            message: /AAD expected as a single argument/,
+          });
+          const managed = (managedNonce(fn) as any)(key, first, aad);
+          throws(() => managed.encrypt(new Uint8Array(0)), {
+            name: 'TypeError',
+            message: /AAD expected as a single argument/,
+          });
+        }
+      }
+    });
+
+    it('CBC and ECB validate padding options at construction', () => {
+      const key = new Uint8Array(16);
+      const iv = new Uint8Array(16);
+      for (const create of [(opts) => ecb(key, opts), (opts) => cbc(key, iv, opts)]) {
+        for (const bad of ['false', '', 0, 1, null, [], {}])
+          throws(() => create({ disablePadding: bad }), /disablePadding.*expected boolean/);
+        for (const bad of [false, 'false', 0, null, []])
+          throws(() => create(bad), /opts.*expected object/);
+        throws(() => create(null), {
+          name: 'TypeError',
+          message: '"opts" expected object, got null',
+        });
+        for (const opts of [{}, { disablePadding: false }, { disablePadding: undefined }])
+          eql(create(opts).encrypt(iv).length, 32);
+        eql(create({ disablePadding: true }).encrypt(iv).length, 16);
+      }
+    });
+
+    it('CBC and ECB options: own properties only, Object.prototype pollution ignored', () => {
+      const key = new Uint8Array(16);
+      const iv = new Uint8Array(16);
+      const proto = Object.prototype as any;
+      for (const create of [(opts) => ecb(key, opts), (opts) => cbc(key, iv, opts)]) {
+        const padded = create(undefined).encrypt(iv);
+        const raw = create({ disablePadding: true }).encrypt(iv);
+        eql(padded.length, 32);
+        // (a) pollution is ignored
+        proto.disablePadding = true;
+        try {
+          eql(create({}).encrypt(iv), padded);
+          eql(create(undefined).encrypt(iv), padded);
+        } finally {
+          delete proto.disablePadding;
+        }
+        // (b) inherited from another object -> TypeError
+        throws(() => create(Object.create({ disablePadding: true })), {
+          name: 'TypeError',
+          message: /"disablePadding" option must be an own property/,
+        });
+        // (c) class instance with own field
+        class Opts {
+          disablePadding = true;
+        }
+        eql(create(new Opts()).encrypt(iv), raw);
+        // (d) cross-realm object
+        eql(create(runInNewContext('({ disablePadding: true })')).encrypt(iv), raw);
+        // (e) null-prototype object
+        eql(create(Object.assign(Object.create(null), { disablePadding: true })).encrypt(iv), raw);
+        throws(() => create(JSON.parse('{"__proto__":{"disablePadding":true}}')), TypeError);
+        throws(() => create(new Uint8Array(1)), TypeError);
+      }
+    });
+
+    it('CFB rejects overlapping src and dst with RangeError', () => {
+      const buf = new Uint8Array(64);
+      const c = cfb(new Uint8Array(16), new Uint8Array(16));
+      throws(() => c.encrypt(buf.subarray(0, 32), buf.subarray(16, 48)), {
+        name: 'RangeError',
+        message: /overlapping src and dst/,
+      });
     });
 
     it('CBC and ECB enforce block sizes when padding is disabled', () => {
@@ -580,6 +703,19 @@ export function test(
         const block = new Uint8Array(16);
         const cipher = init();
         eql(cipher.decrypt(cipher.encrypt(block)), block);
+      }
+    });
+
+    it('managedNonce requests a nonce for each encryption, including after child failure', () => {
+      let nonceNumber = 0;
+      const create = managedNonce(cbc, (len = 32) => new Uint8Array(len).fill(++nonceNumber));
+      const cipher = create(new Uint8Array(16), { disablePadding: true });
+      throws(() => cipher.encrypt(new Uint8Array(1)));
+      const block = new Uint8Array(16);
+      for (const expectedNonce of [2, 3]) {
+        const ciphertext = cipher.encrypt(block);
+        eql(ciphertext.subarray(0, 16), new Uint8Array(16).fill(expectedNonce));
+        eql(cipher.decrypt(ciphertext), block);
       }
     });
 
@@ -645,13 +781,14 @@ export function test(
           }
 
           // Method tests
-          it('reject invalid encrypt input', () => {
+          it('invalid encrypt input consumes the attempt', () => {
             const key = new Uint8Array(keyLen);
             const nonce = fn.nonceLength ? new Uint8Array(fn.nonceLength) : undefined;
-            const cipher = nonce ? fn(key, nonce) : fn(key);
 
             for (const invalid of INVALID_BYTE_ARRAYS) {
-              throws(() => cipher.encrypt(invalid));
+              const cipher = nonce ? fn(key, nonce) : fn(key);
+              throws(() => cipher.encrypt(invalid), TypeError);
+              throws(() => cipher.encrypt(new Uint8Array(16)), /cannot encrypt\(\) twice/);
             }
           });
 

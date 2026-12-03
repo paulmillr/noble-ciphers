@@ -38,11 +38,14 @@ export function test(
         eql(inc.outputLen, 16);
         inc.update(a).update(b);
         single.update(concatBytes(a, b));
+        throws(() => inc.digestInto(new Uint8Array(inc.outputLen - 1)), RangeError);
         const out = new Uint8Array(16);
         eql(inc.digestInto(out), undefined);
         eql(out, single.digest());
         eql(out, mac(concatBytes(a, b), key));
         throws(() => inc.update(new Uint8Array([7])), /digest/);
+        throws(() => inc.digestInto(out), /digest/);
+        throws(() => single.update(a), /destroyed/);
         single.destroy();
         inc.destroy();
         throws(() => inc.digest(), /destroyed/);

@@ -171,6 +171,73 @@ describe('FF1', () => {
     }
   });
 
+  it('preserves ciphertext for long decimal and binary numeral strings', () => {
+    const key = fromHex('2b7e151628aed2a6abf7158809cf4f3c');
+    const tweak = fromHex('39383736353433323130');
+    const decimal = FF1(10, key, tweak);
+    const digits = Array.from({ length: 130 }, (_, i) => (i * 7) % 10);
+    const encryptedDigits = Array.from(
+      '77129272758761213604762115016581645147075417626759537028173026369' +
+        '81379510456393940245471691428757533206652741514048994525152293892',
+      Number
+    );
+    eql(decimal.encrypt(digits), encryptedDigits);
+    eql(decimal.decrypt(encryptedDigits), digits);
+
+    const binary = BinaryFF1(key, tweak);
+    const bytes = Uint8Array.from({ length: 100 }, (_, i) => i * 37);
+    const encryptedBytes = fromHex(
+      'af9377ee06ed906cd8dca06a07a71c7820a72a36c3dbf93ba37a59e9b89d7a9a' +
+        'cdfe853b4defe4ec115fdf48b468e31dfe15e9334073983d1ac4caa0af2868f3' +
+        '9a5c81481d4fab12b045bc1a9044c1b48907a0dd9a4d368853e79757df8254a0030d087f'
+    );
+    eql(binary.encrypt(bytes), encryptedBytes);
+    eql(binary.decrypt(encryptedBytes), bytes);
+    for (const len of [127, 128, 129, 130, 257]) {
+      const ff1 = FF1(65535, key, tweak);
+      const x = Array.from({ length: len }, (_, i) => (i * 1009) % 65535);
+      eql(ff1.decrypt(ff1.encrypt(x)), x);
+    }
+  });
+
+  it('rejects byte arguments after the input and accepts use as a map callback', () => {
+    const key = new Uint8Array(16);
+    const bytes = Uint8Array.of(1, 2, 3);
+    function check<T>(cipher: { encrypt(x: T): T; decrypt(x: T): T }, data: T) {
+      for (const fn of [cipher.encrypt, cipher.decrypt]) {
+        throws(() => (fn as any)(data, bytes), {
+          name: 'TypeError',
+          message: /tweak.*output not supported/,
+        });
+        eql([data].map(fn), [fn(data)]);
+      }
+    }
+    check(FF1(10, key), [1, 2, 3]);
+    check(BinaryFF1(key), bytes);
+  });
+
+  it('checks the borrowed tweak length before encoding its four-byte field', () => {
+    const key = new Uint8Array(16);
+    const tweak = new Uint8Array(0);
+    const digits = FF1(10, key, tweak);
+    const binary = BinaryFF1(key, tweak);
+    // Report the boundary length on the first read only, so a regression cannot allocate 4 GiB.
+    let length: number;
+    Object.defineProperty(tweak, 'length', {
+      get() {
+        const current = length;
+        length = 0;
+        return current;
+      },
+    });
+    for (const method of ['encrypt', 'decrypt'] as const) {
+      length = 2 ** 32;
+      throws(() => digits[method]([1, 2, 3]), /tweak should be less than 4gb/);
+      length = 2 ** 32;
+      throws(() => binary[method](Uint8Array.of(1)), /tweak should be less than 4gb/);
+    }
+  });
+
   it('throw on wrong radix', () => {
     throws(() => FF1(1, new Uint8Array(16)).encrypt([1]));
   });

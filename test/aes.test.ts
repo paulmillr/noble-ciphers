@@ -107,6 +107,31 @@ export function test(
           }
         );
       });
+    if (unsafe?.ctr32)
+      it('unsafe ctr32 rejects output that overwrites unread input', () => {
+        const xk = unsafe.expandKeyLE(new Uint8Array(16).fill(1));
+        const msg = Uint8Array.from({ length: 48 }, (_, i) => i);
+        for (const isLE of [false, true]) {
+          const exp = unsafe.ctr32(xk, isLE, new Uint8Array(16), msg);
+          const buf = new Uint8Array(64);
+          buf.set(msg);
+          throws(
+            () => unsafe.ctr32(xk, isLE, new Uint8Array(16), buf.subarray(0, 48), buf.subarray(16)),
+            { name: 'RangeError', message: /complex overlap/ }
+          );
+          eql(buf.subarray(0, 48), msg);
+          // Exact in-place and output-before-input stay supported, same as ctrCounter.
+          eql(
+            unsafe.ctr32(xk, isLE, new Uint8Array(16), buf.subarray(0, 48), buf.subarray(0, 48)),
+            exp
+          );
+          buf.set(msg, 16);
+          eql(
+            unsafe.ctr32(xk, isLE, new Uint8Array(16), buf.subarray(16), buf.subarray(0, 48)),
+            exp
+          );
+        }
+      });
     it('rejects invalid keys before allocation and wipes plaintext copies', () => {
       const Native = Uint8Array;
       const key = new Native(16);
@@ -162,6 +187,11 @@ export function test(
           fn();
           return allocs.slice();
         };
+        // Construct CBC instances outside the measured calls: construction copies the 16-byte
+        // public IV (the cipher owns its nonce), which is neither message-sized nor plaintext.
+        const cbcNoPad = (k: Uint8Array) => cbc(k, iv, { disablePadding: true });
+        const invalidCbc = [cbcNoPad(invalidKey), cbcNoPad(invalidKey)];
+        const wipeCbc = [cbcNoPad(key), cbc(key, iv)];
         const got = {
           invalid: {
             ecbEncrypt: rejectsBeforeAlloc(() =>
@@ -170,12 +200,8 @@ export function test(
             ecbDecrypt: rejectsBeforeAlloc(() =>
               ecb(invalidKey, { disablePadding: true }).decrypt(data)
             ),
-            cbcDecrypt: rejectsBeforeAlloc(() =>
-              cbc(invalidKey, iv, { disablePadding: true }).decrypt(data)
-            ),
-            cbcEncrypt: rejectsBeforeAlloc(() =>
-              cbc(invalidKey, iv, { disablePadding: true }).encrypt(off)
-            ),
+            cbcDecrypt: rejectsBeforeAlloc(() => invalidCbc[0].decrypt(data)),
+            cbcEncrypt: rejectsBeforeAlloc(() => invalidCbc[1].encrypt(off)),
           },
           detached: {
             ecbEncrypt: rejectsDetached((key) => {
@@ -215,11 +241,9 @@ export function test(
           },
           wiped: {
             ecbEncrypt: wipedCopies(() => ecb(key, { disablePadding: true }).encrypt(plaintext)),
-            cbcEncrypt: wipedCopies(() =>
-              cbc(key, iv, { disablePadding: true }).encrypt(plaintext)
-            ),
+            cbcEncrypt: wipedCopies(() => wipeCbc[0].encrypt(plaintext)),
             ecbPadded: wipedScratch(() => ecb(key).encrypt(padded, ecbOut)),
-            cbcPadded: wipedScratch(() => cbc(key, iv).encrypt(padded, cbcOut)),
+            cbcPadded: wipedScratch(() => wipeCbc[1].encrypt(padded, cbcOut)),
           },
         };
         const zero = new Native(plaintext.length);
@@ -334,6 +358,19 @@ export function test(
       const ct = cbc(key, iv).encrypt(hex.decode('68656c6c6f'));
       ct[ct.length - 1] ^= 1;
       throws(() => cbc(key, iv).decrypt(ct), /bad decrypt/);
+    });
+    it('CBC/ECB clean output on invalid PKCS padding', () => {
+      const key = new Uint8Array(16);
+      const iv = new Uint8Array(16);
+      for (const init of [() => cbc(key, iv), () => ecb(key)]) {
+        // Dropping the padding block makes 0xff the last plaintext byte, which is never valid padding.
+        const ct = init().encrypt(new Uint8Array(32).fill(0xff)).subarray(0, 32);
+        const out = new Uint8Array(32).fill(1);
+        throws(() => init().decrypt(ct, out), /bad decrypt/);
+        eql(out, new Uint8Array(32));
+        throws(() => init().decrypt(ct, ct), /bad decrypt/);
+        eql(ct, new Uint8Array(32));
+      }
     });
     describe('NIST 800-38a', () => {
       for (const t of NIST_VECTORS) {
