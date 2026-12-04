@@ -5,17 +5,17 @@
 /*! noble-ciphers - MIT License (c) 2023 Paul Miller (paulmillr.com) */
 
 /**
- * Bytes API type helpers for old + new TypeScript.
+ * Bytes API type helpers. Exported for users; the library itself no longer uses them.
  *
- * TS 5.6 has `Uint8Array`, while TS 5.9+ made it generic `Uint8Array<ArrayBuffer>`.
- * We can't use specific return type, because TS 5.6 will error.
- * We can't use generic return type, because most TS 5.9 software will expect specific type.
+ * Requires TypeScript 5.7+, where typed arrays are generic: `Uint8Array<ArrayBuffer>`.
+ * Library APIs accept broad inputs (`Uint8Array`) and return specific outputs
+ * (`Uint8Array<ArrayBuffer>`), so results can be passed to e.g. WebCrypto `BufferSource`.
  *
  * Maps typed-array input leaves to broad forms.
  * These are compatibility adapters, not ownership guarantees.
  *
  * - `TArg` keeps byte inputs broad.
- * - `TRet` marks byte outputs for TS 5.6 and TS 5.9+ compatibility.
+ * - `TRet` marks byte outputs as `ArrayBuffer`-backed.
  */
 export type TypedArg<T> = T extends BigInt64Array
   ? BigInt64Array
@@ -206,14 +206,14 @@ export function anumber(n: number, title: string = ''): number {
  * ```
  */
 export function abytes(
-  value: TArg<Uint8Array>,
+  value: Uint8Array,
   length?: number,
   title: string = ''
-): TRet<Uint8Array> {
+): Uint8Array<ArrayBuffer> {
   // Success path first: this runs at the start of every update() / digestInto(), and the
   // common `abytes(data)` form must not pay for length handling it does not use.
   if (isBytes(value) && (length === undefined || value.length === length))
-    return value as TRet<Uint8Array>;
+    return value as Uint8Array<ArrayBuffer>;
   // Error path: recompute freely to build the exact message.
   if (length !== undefined) anumber(length, 'length');
   const bytes = isBytes(value);
@@ -347,7 +347,7 @@ export function aoutput32(out: any, instance: any): void {
 
 /** One-shot hash helper with `.create()`. */
 export type IHash = {
-  (data: string | TArg<Uint8Array>): TRet<Uint8Array>;
+  (data: string | Uint8Array): Uint8Array<ArrayBuffer>;
   /** Input block size in bytes. */
   blockLen: number;
   /** Digest size in bytes. */
@@ -358,7 +358,7 @@ export type IHash = {
 
 /** One-shot MAC helper with `.create()`. */
 export type CMac<H extends IHash2 = IHash2, A extends any[] = []> = {
-  (msg: TArg<Uint8Array>, key: TArg<Uint8Array>): TRet<Uint8Array>;
+  (msg: Uint8Array, key: Uint8Array): Uint8Array<ArrayBuffer>;
   /** Input block size in bytes. */
   blockLen: number;
   /** Digest size in bytes. */
@@ -369,7 +369,7 @@ export type CMac<H extends IHash2 = IHash2, A extends any[] = []> = {
    * @param args - Additional constructor arguments, when the MAC wrapper needs them.
    * @returns Fresh incremental MAC instance.
    */
-  create(key: TArg<Uint8Array>, ...args: A): H;
+  create(key: Uint8Array, ...args: A): H;
 };
 
 /** Generic type encompassing 8/16/32-bit typed arrays, but not 64-bit. */
@@ -388,8 +388,8 @@ export type TypedArray = Int8Array | Uint8ClampedArray | Uint8Array |
  * u8(new Uint32Array([1]));
  * ```
  */
-export function u8(arr: TArg<TypedArray>): TRet<Uint8Array> {
-  return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength) as TRet<Uint8Array>;
+export function u8(arr: TypedArray): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength) as Uint8Array<ArrayBuffer>;
 }
 
 /**
@@ -404,12 +404,12 @@ export function u8(arr: TArg<TypedArray>): TRet<Uint8Array> {
  * u32(new Uint8Array(4));
  * ```
  */
-export function u32(arr: TArg<TypedArray>): TRet<Uint32Array> {
+export function u32(arr: TypedArray): Uint32Array<ArrayBuffer> {
   return new Uint32Array(
     arr.buffer,
     arr.byteOffset,
     Math.floor(arr.byteLength / 4)
-  ) as TRet<Uint32Array>;
+  ) as Uint32Array<ArrayBuffer>;
 }
 
 /**
@@ -424,7 +424,7 @@ export function u32(arr: TArg<TypedArray>): TRet<Uint32Array> {
  * clean(bytes);
  * ```
  */
-export function clean(...arrays: TArg<TypedArray[]>): void {
+export function clean(...arrays: TypedArray[]): void {
   for (let i = 0; i < arrays.length; i++) {
     arrays[i].fill(0);
   }
@@ -441,7 +441,7 @@ export function clean(...arrays: TArg<TypedArray[]>): void {
  * createView(new Uint8Array(4));
  * ```
  */
-export function createView(arr: TArg<TypedArray>): DataView {
+export function createView(arr: TypedArray): DataView {
   return new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
 }
 
@@ -498,11 +498,11 @@ export const swap8IfBE: (n: number) => number = isLE
  * byteSwap32(new Uint32Array([0x11223344]));
  * ```
  */
-export function byteSwap32(arr: TArg<Uint32Array>): TRet<Uint32Array> {
+export function byteSwap32(arr: Uint32Array): Uint32Array<ArrayBuffer> {
   for (let i = 0; i < arr.length; i++) {
     arr[i] = byteSwap(arr[i]);
   }
-  return arr as TRet<Uint32Array>;
+  return arr as Uint32Array<ArrayBuffer>;
 }
 
 /**
@@ -516,8 +516,8 @@ export function byteSwap32(arr: TArg<Uint32Array>): TRet<Uint32Array> {
  * swap32IfBE(new Uint32Array([0x11223344]));
  * ```
  */
-export const swap32IfBE: (u: TArg<Uint32Array>) => TRet<Uint32Array> = isLE
-  ? (u: TArg<Uint32Array>) => u as TRet<Uint32Array>
+export const swap32IfBE: (u: Uint32Array) => Uint32Array<ArrayBuffer> = isLE
+  ? (u: Uint32Array) => u as Uint32Array<ArrayBuffer>
   : byteSwap32;
 
 // Built-in hex conversion:
@@ -543,7 +543,7 @@ const hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) =>
  * bytesToHex(Uint8Array.from([0xca, 0xfe, 0x01, 0x23])); // 'cafe0123'
  * ```
  */
-export function bytesToHex(bytes: TArg<Uint8Array>): string {
+export function bytesToHex(bytes: Uint8Array): string {
   abytes(bytes);
   // @ts-ignore
   if (hasHexBuiltin) return bytes.toHex();
@@ -584,7 +584,7 @@ function asciiToBase16(ch: number): number | undefined {
  * hexToBytes('cafe0123'); // Uint8Array.from([0xca, 0xfe, 0x01, 0x23])
  * ```
  */
-export function hexToBytes(hex: string): TRet<Uint8Array> {
+export function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
   if (typeof hex !== 'string') throw new TypeError('hex string expected, got ' + typeof hex);
   if (hasHexBuiltin) {
     try {
@@ -648,7 +648,7 @@ export function hexToNumber(hex: string): bigint {
  * bytesToNumberBE(new Uint8Array([1, 0]));
  * ```
  */
-export function bytesToNumberBE(bytes: TArg<Uint8Array>): bigint {
+export function bytesToNumberBE(bytes: Uint8Array): bigint {
   return hexToNumber(bytesToHex(bytes));
 }
 
@@ -682,7 +682,7 @@ function abignumber<T extends number | bigint>(n: T): T {
  * numberToBytesBE(1, 2);
  * ```
  */
-export function numberToBytesBE(n: number | bigint, len: number): TRet<Uint8Array> {
+export function numberToBytesBE(n: number | bigint, len: number): Uint8Array<ArrayBuffer> {
   anumber(len);
   if (len === 0) throw new Error('zero output length is invalid');
   n = abignumber(n);
@@ -710,9 +710,9 @@ declare const TextDecoder: any;
  * utf8ToBytes('abc'); // new Uint8Array([97, 98, 99])
  * ```
  */
-export function utf8ToBytes(str: string): TRet<Uint8Array> {
+export function utf8ToBytes(str: string): Uint8Array<ArrayBuffer> {
   if (typeof str !== 'string') throw new TypeError('string expected');
-  return new Uint8Array(new TextEncoder().encode(str)) as TRet<Uint8Array>; // {@link https://bugzil.la/1681809 | Firefox bug 1681809}
+  return new Uint8Array(new TextEncoder().encode(str)); // {@link https://bugzil.la/1681809 | Firefox bug 1681809}
 }
 
 /**
@@ -727,7 +727,7 @@ export function utf8ToBytes(str: string): TRet<Uint8Array> {
  * bytesToUtf8(new Uint8Array([97, 98, 99])); // 'abc'
  * ```
  */
-export function bytesToUtf8(bytes: TArg<Uint8Array>): string {
+export function bytesToUtf8(bytes: Uint8Array): string {
   return new TextDecoder().decode(bytes);
 }
 
@@ -744,7 +744,7 @@ export function bytesToUtf8(bytes: TArg<Uint8Array>): string {
  * overlapBytes(new Uint8Array(4), new Uint8Array(4));
  * ```
  */
-export function overlapBytes(a: TArg<Uint8Array>, b: TArg<Uint8Array>): boolean {
+export function overlapBytes(a: Uint8Array, b: Uint8Array): boolean {
   // Zero-length views cannot overwrite anything, even if their offset sits inside another range.
   if (!a.byteLength || !b.byteLength) return false;
   return (
@@ -768,7 +768,7 @@ export function overlapBytes(a: TArg<Uint8Array>, b: TArg<Uint8Array>): boolean 
  * complexOverlapBytes(buffer.subarray(0, 4), buffer.subarray(2, 6));
  * ```
  */
-export function complexOverlapBytes(input: TArg<Uint8Array>, output: TArg<Uint8Array>): void {
+export function complexOverlapBytes(input: Uint8Array, output: Uint8Array): void {
   // This is very cursed. It works somehow, but I'm completely unsure,
   // reasoning about overlapping aligned windows is very hard.
   if (overlapBytes(input, output) && input.byteOffset < output.byteOffset)
@@ -787,7 +787,7 @@ export function complexOverlapBytes(input: TArg<Uint8Array>, output: TArg<Uint8A
  * concatBytes(new Uint8Array([1]), new Uint8Array([2]));
  * ```
  */
-export function concatBytes(...arrays: TArg<Uint8Array[]>): TRet<Uint8Array> {
+export function concatBytes(...arrays: Uint8Array[]): Uint8Array<ArrayBuffer> {
   let sum = 0;
   for (let i = 0; i < arrays.length; i++) {
     const a = arrays[i];
@@ -800,7 +800,7 @@ export function concatBytes(...arrays: TArg<Uint8Array[]>): TRet<Uint8Array> {
     res.set(a, pad);
     pad += a.length;
   }
-  return res as TRet<Uint8Array>;
+  return res;
 }
 
 // Used in ARX only
@@ -860,7 +860,7 @@ export function checkOpts<T1 extends EmptyObj, T2 extends EmptyObj>(
  * equalBytes(new Uint8Array([1]), new Uint8Array([1]));
  * ```
  */
-export function equalBytes(a: TArg<Uint8Array>, b: TArg<Uint8Array>): boolean {
+export function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
   a = abytes(a);
   b = abytes(b);
   if (a.length !== b.length) return false;
@@ -881,18 +881,18 @@ export interface IHash2 {
    * @param buf - Data chunk to hash.
    * @returns The same hash instance for chaining.
    */
-  update(buf: string | TArg<Uint8Array>): this;
+  update(buf: string | Uint8Array): this;
   /**
    * Writes the final digest into a caller-provided buffer.
    * @param buf - Destination buffer for the digest bytes.
    * @returns Nothing. Implementations write into `buf` in place.
    */
-  digestInto(buf: TArg<Uint8Array>): void;
+  digestInto(buf: Uint8Array): void;
   /**
    * Finalizes the hash and returns a fresh digest buffer.
    * @returns Digest bytes.
    */
-  digest(): TRet<Uint8Array>;
+  digest(): Uint8Array<ArrayBuffer>;
   /**
    * Resets internal state. Makes Hash instance unusable.
    * Reset is impossible for keyed hashes if key is consumed into state. If digest is not consumed
@@ -912,20 +912,20 @@ export interface IHash2 {
  */
 export function wrapMacConstructor<H extends IHash2, A extends any[] = []>(
   keyLen: number,
-  macCons: TArg<(key: Uint8Array, ...args: A) => H>,
-  fromMsg?: TArg<(msg: Uint8Array) => A>
-): TRet<CMac<H, A>> {
-  const mac = macCons as (key: TArg<Uint8Array>, ...args: A) => H;
-  const getArgs = (fromMsg || (() => [] as unknown as A)) as (msg: TArg<Uint8Array>) => A;
-  const macC: any = (msg: TArg<Uint8Array>, key: TArg<Uint8Array>): TRet<Uint8Array> =>
+  macCons: (key: Uint8Array, ...args: A) => H,
+  fromMsg?: (msg: Uint8Array) => A
+): CMac<H, A> {
+  const mac = macCons as (key: Uint8Array, ...args: A) => H;
+  const getArgs = (fromMsg || (() => [] as unknown as A)) as (msg: Uint8Array) => A;
+  const macC: any = (msg: Uint8Array, key: Uint8Array): Uint8Array<ArrayBuffer> =>
     mac(key, ...getArgs(msg))
       .update(msg)
       .digest();
   const tmp = mac(new Uint8Array(keyLen), ...getArgs(new Uint8Array(0)));
   macC.outputLen = tmp.outputLen;
   macC.blockLen = tmp.blockLen;
-  macC.create = (key: TArg<Uint8Array>, ...args: A) => mac(key, ...args);
-  return macC as TRet<CMac<H, A>>;
+  macC.create = (key: Uint8Array, ...args: A) => mac(key, ...args);
+  return macC as CMac<H, A>;
 }
 
 // This will allow to re-use with composable things like packed & base encoders
@@ -938,13 +938,13 @@ export type Cipher = {
    * @param plaintext - Data to encrypt.
    * @returns Ciphertext bytes.
    */
-  encrypt(plaintext: TArg<Uint8Array>): TRet<Uint8Array>;
+  encrypt(plaintext: Uint8Array): Uint8Array<ArrayBuffer>;
   /**
    * Decrypts ciphertext bytes.
    * @param ciphertext - Data to decrypt.
    * @returns Plaintext bytes.
    */
-  decrypt(ciphertext: TArg<Uint8Array>): TRet<Uint8Array>;
+  decrypt(ciphertext: Uint8Array): Uint8Array<ArrayBuffer>;
 };
 
 /** Async cipher e.g. from built-in WebCrypto. */
@@ -954,13 +954,13 @@ export type AsyncCipher = {
    * @param plaintext - Data to encrypt.
    * @returns Promise resolving to ciphertext bytes.
    */
-  encrypt(plaintext: TArg<Uint8Array>): Promise<TRet<Uint8Array>>;
+  encrypt(plaintext: Uint8Array): Promise<Uint8Array<ArrayBuffer>>;
   /**
    * Decrypts ciphertext bytes.
    * @param ciphertext - Data to decrypt.
    * @returns Promise resolving to plaintext bytes.
    */
-  decrypt(ciphertext: TArg<Uint8Array>): Promise<TRet<Uint8Array>>;
+  decrypt(ciphertext: Uint8Array): Promise<Uint8Array<ArrayBuffer>>;
 };
 
 /** Cipher with `output` argument which can optimize by doing 1 less allocation. */
@@ -971,14 +971,14 @@ export type CipherWithOutput = Cipher & {
    * @param output - Optional destination buffer.
    * @returns Ciphertext bytes.
    */
-  encrypt(plaintext: TArg<Uint8Array>, output?: TArg<Uint8Array>): TRet<Uint8Array>;
+  encrypt(plaintext: Uint8Array, output?: Uint8Array): Uint8Array<ArrayBuffer>;
   /**
    * Decrypts ciphertext bytes into an optional caller-provided buffer.
    * @param ciphertext - Data to decrypt.
    * @param output - Optional destination buffer.
    * @returns Plaintext bytes.
    */
-  decrypt(ciphertext: TArg<Uint8Array>, output?: TArg<Uint8Array>): TRet<Uint8Array>;
+  decrypt(ciphertext: Uint8Array, output?: Uint8Array): Uint8Array<ArrayBuffer>;
 };
 
 /**
@@ -1005,9 +1005,9 @@ export type CipherParams = {
  * @returns Cipher instance with caller-managed output buffers.
  */
 export type ARXCipher = ((
-  key: TArg<Uint8Array>,
-  nonce: TArg<Uint8Array>,
-  AAD?: TArg<Uint8Array>
+  key: Uint8Array,
+  nonce: Uint8Array,
+  AAD?: Uint8Array
 ) => CipherWithOutput) & {
   blockSize: number;
   nonceLength: number;
@@ -1019,7 +1019,7 @@ export type ARXCipher = ((
  * @param args - Additional constructor arguments, such as nonce or IV.
  * @returns Cipher instance.
  */
-export type CipherCons<T extends any[]> = (key: TArg<Uint8Array>, ...args: T) => Cipher;
+export type CipherCons<T extends any[]> = (key: Uint8Array, ...args: T) => Cipher;
 
 /**
  * Rejects byte arguments that a cipher constructor would otherwise leave unauthenticated.
@@ -1065,7 +1065,7 @@ export const wrapCipher = <C extends CipherCons<any>, P extends CipherParams>(
   params: P,
   constructor: C
 ): C & P => {
-  function wrappedCipher(key: TArg<Uint8Array>, ...args: any[]): TRet<CipherWithOutput> {
+  function wrappedCipher(key: Uint8Array, ...args: any[]): CipherWithOutput {
     // Validate key
     abytes(key, undefined, 'key');
 
@@ -1089,7 +1089,7 @@ export const wrapCipher = <C extends CipherCons<any>, P extends CipherParams>(
     if (params.withAAD && args[aadStart] !== undefined) abytes(args[aadStart], undefined, 'AAD');
 
     const cipher = constructor(key, ...args);
-    const checkOutput = (fnLength: number, output?: TArg<Uint8Array>) => {
+    const checkOutput = (fnLength: number, output?: Uint8Array) => {
       if (output !== undefined) {
         if (fnLength !== 2) throw new TypeError('cipher output not supported');
         abytes(output, undefined, 'output');
@@ -1098,14 +1098,14 @@ export const wrapCipher = <C extends CipherCons<any>, P extends CipherParams>(
     // Create wrapped cipher with validation and single-use encryption
     let consumed = false;
     const wrCipher = {
-      encrypt(data: TArg<Uint8Array>, output?: TArg<Uint8Array>) {
+      encrypt(data: Uint8Array, output?: Uint8Array) {
         // Any encrypt attempt consumes the instance, even if validation rejects below.
         consumed = _consumeEncryption(consumed);
         abytes(data, undefined, 'data');
         checkOutput(cipher.encrypt.length, output);
         return (cipher as CipherWithOutput).encrypt(data, output);
       },
-      decrypt(data: TArg<Uint8Array>, output?: TArg<Uint8Array>) {
+      decrypt(data: Uint8Array, output?: Uint8Array) {
         abytes(data, undefined, 'data');
         if (tagl && data.length < tagl)
           throw new Error('"ciphertext" expected length >= tagLength=' + tagl);
@@ -1114,7 +1114,7 @@ export const wrapCipher = <C extends CipherCons<any>, P extends CipherParams>(
       },
     };
 
-    return wrCipher as TRet<CipherWithOutput>;
+    return wrCipher;
   }
 
   Object.assign(wrappedCipher, params);
@@ -1131,12 +1131,12 @@ export const wrapCipher = <C extends CipherCons<any>, P extends CipherParams>(
  * @returns Output bytes.
  */
 export type XorStream = (
-  key: TArg<Uint8Array>,
-  nonce: TArg<Uint8Array>,
-  data: TArg<Uint8Array>,
-  output?: TArg<Uint8Array>,
+  key: Uint8Array,
+  nonce: Uint8Array,
+  data: Uint8Array,
+  output?: Uint8Array,
   counter?: number
-) => TRet<Uint8Array>;
+) => Uint8Array<ArrayBuffer>;
 
 /**
  * By default, returns u8a of length.
@@ -1157,16 +1157,16 @@ export type XorStream = (
  */
 export function getOutput(
   expectedLength: number,
-  out?: TArg<Uint8Array>,
+  out?: Uint8Array,
   onlyAligned = true
-): TRet<Uint8Array> {
+): Uint8Array<ArrayBuffer> {
   anumber(expectedLength, 'expectedLength');
   abool(onlyAligned, 'onlyAligned');
-  if (out === undefined) return new Uint8Array(expectedLength) as TRet<Uint8Array>;
+  if (out === undefined) return new Uint8Array(expectedLength);
   // Keep Buffer/cross-realm Uint8Array support here instead of trusting a shape-compatible object.
   abytes(out, expectedLength, 'output');
   if (onlyAligned && !isAligned32(out)) throw new Error('invalid output, must be aligned');
-  return out as TRet<Uint8Array>;
+  return out as Uint8Array<ArrayBuffer>;
 }
 
 /**
@@ -1187,7 +1187,11 @@ export function getOutput(
  * u64Lengths(16, 8, true);
  * ```
  */
-export function u64Lengths(dataLength: number, aadLength: number, isLE: boolean): TRet<Uint8Array> {
+export function u64Lengths(
+  dataLength: number,
+  aadLength: number,
+  isLE: boolean
+): Uint8Array<ArrayBuffer> {
   // Reject coercible non-number lengths like '10' and true before BigInt(...) accepts them.
   anumber(dataLength);
   anumber(aadLength);
@@ -1196,7 +1200,7 @@ export function u64Lengths(dataLength: number, aadLength: number, isLE: boolean)
   const view = createView(num);
   view.setBigUint64(0, BigInt(aadLength), isLE);
   view.setBigUint64(8, BigInt(dataLength), isLE);
-  return num as TRet<Uint8Array>;
+  return num;
 }
 
 /**
@@ -1210,7 +1214,7 @@ export function u64Lengths(dataLength: number, aadLength: number, isLE: boolean)
  * isAligned32(new Uint8Array(4));
  * ```
  */
-export function isAligned32(bytes: TArg<Uint8Array>): boolean {
+export function isAligned32(bytes: Uint8Array): boolean {
   return bytes.byteOffset % 4 === 0;
 }
 
@@ -1226,10 +1230,10 @@ export function isAligned32(bytes: TArg<Uint8Array>): boolean {
  * copyBytes(new Uint8Array([1, 2]));
  * ```
  */
-export function copyBytes(bytes: TArg<Uint8Array>): TRet<Uint8Array> {
+export function copyBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   // `Uint8Array.from(...)` would also accept arrays / other typed arrays. Keep this helper strict
   // because callers use it at byte-validation boundaries before mutating the detached copy.
-  return Uint8Array.from(abytes(bytes)) as TRet<Uint8Array>;
+  return Uint8Array.from(abytes(bytes));
 }
 
 /**
@@ -1248,7 +1252,7 @@ export function copyBytes(bytes: TArg<Uint8Array>): TRet<Uint8Array> {
  * const key = randomBytes(16);
  * ```
  */
-export function randomBytes(bytesLength = 32): TRet<Uint8Array> {
+export function randomBytes(bytesLength = 32): Uint8Array<ArrayBuffer> {
   // Match the repo's other length-taking helpers instead of relying on Uint8Array coercion.
   anumber(bytesLength, 'bytesLength');
   const cr = typeof globalThis === 'object' ? (globalThis as any).crypto : null;
@@ -1275,13 +1279,13 @@ export interface PRG {
    * Mixes fresh entropy into the current generator state.
    * @param seed - Entropy bytes to absorb.
    */
-  addEntropy(seed: TArg<Uint8Array>): void;
+  addEntropy(seed: Uint8Array): void;
   /**
    * Produces a requested number of pseudorandom bytes.
    * @param bytesLength - Number of bytes to generate.
    * @returns Random byte array.
    */
-  randomBytes(bytesLength: number): TRet<Uint8Array>;
+  randomBytes(bytesLength: number): Uint8Array<ArrayBuffer>;
   /** Destroys the generator state. */
   clean(): void;
 }
@@ -1292,7 +1296,7 @@ export type RemoveNonce<T extends (...args: any) => any> = T extends (
   arg1: any,
   ...rest: infer R
 ) => infer Ret
-  ? (key: TArg<Uint8Array>, ...args: R) => Ret extends CipherWithOutput ? Cipher : Ret
+  ? (key: Uint8Array, ...args: R) => Ret extends CipherWithOutput ? Cipher : Ret
   : never;
 /**
  * Cipher constructor that requires a nonce argument.
@@ -1302,8 +1306,8 @@ export type RemoveNonce<T extends (...args: any) => any> = T extends (
  * @returns Cipher instance.
  */
 export type CipherWithNonce = ((
-  key: TArg<Uint8Array>,
-  nonce: TArg<Uint8Array>,
+  key: Uint8Array,
+  nonce: Uint8Array,
   ...args: any[]
 ) => Cipher | AsyncCipher) & {
   nonceLength: number;
@@ -1341,19 +1345,15 @@ export type CipherWithNonce = ((
  */
 export function managedNonce<T extends CipherWithNonce>(
   fn: T,
-  randomBytes_: typeof randomBytes = randomBytes
-): TRet<RemoveNonce<T>> {
+  randomBytes_: (bytesLength?: number) => Uint8Array = randomBytes
+): RemoveNonce<T> {
   if (typeof fn !== 'function')
     throw new TypeError('"fn" expected cipher constructor, got type=' + typeof fn);
   if (typeof randomBytes_ !== 'function')
     throw new TypeError('"randomBytes_" expected function, got type=' + typeof randomBytes_);
   const { nonceLength } = fn;
   anumber(nonceLength, 'fn.nonceLength');
-  const addNonce = (
-    nonce: TArg<Uint8Array>,
-    ciphertext: TArg<Uint8Array>,
-    plaintext: TArg<Uint8Array>
-  ) => {
+  const addNonce = (nonce: Uint8Array, ciphertext: Uint8Array, plaintext: Uint8Array) => {
     const out = concatBytes(nonce, ciphertext);
     // Wrapped ciphers may alias caller plaintext on encrypt(); never zero
     // caller-owned buffers here.
@@ -1365,8 +1365,8 @@ export function managedNonce<T extends CipherWithNonce>(
   // - nonce may unalign dst and break everything
   // - we create new u8a anyway (concatBytes)
   // - previously we passed all args to cipher, but that was mistake!
-  const res = ((key: TArg<Uint8Array>, ...args: any[]): any => ({
-    encrypt(plaintext: TArg<Uint8Array>, output: unknown = undefined) {
+  const res = ((key: Uint8Array, ...args: any[]): any => ({
+    encrypt(plaintext: Uint8Array, output: unknown = undefined) {
       abytes(plaintext, undefined, 'data');
       if (output !== undefined) throw new TypeError('cipher output not supported');
       const nonce = randomBytes_(nonceLength);
@@ -1376,7 +1376,7 @@ export function managedNonce<T extends CipherWithNonce>(
         return encrypted.then((ct) => addNonce(nonce, ct, plaintext));
       return addNonce(nonce, encrypted, plaintext);
     },
-    decrypt(ciphertext: TArg<Uint8Array>, output: unknown = undefined) {
+    decrypt(ciphertext: Uint8Array, output: unknown = undefined) {
       abytes(ciphertext, undefined, 'data');
       if (output !== undefined) throw new TypeError('cipher output not supported');
       const nonce = ciphertext.subarray(0, nonceLength);
@@ -1388,8 +1388,8 @@ export function managedNonce<T extends CipherWithNonce>(
   if ('blockSize' in fn) res.blockSize = (fn as any).blockSize;
   if ('tagLength' in fn) res.tagLength = (fn as any).tagLength;
   if ('withAAD' in fn) res.withAAD = (fn as any).withAAD;
-  return res as TRet<RemoveNonce<T>>;
+  return res;
 }
 
 /** `Uint8Array.of()` return type helper for TS 5.9. */
-export type Uint8ArrayBuffer = TRet<Uint8Array>;
+export type Uint8ArrayBuffer = Uint8Array<ArrayBuffer>;

@@ -21,8 +21,6 @@ import { poly1305 } from './_poly1305.ts';
 import {
   type ARXCipher,
   type CipherWithOutput,
-  type TArg,
-  type TRet,
   type XorStream,
   abytes,
   _checkExtraAAD,
@@ -45,7 +43,7 @@ import {
 /** RFC 8439 §2.3 block core for `state = constants | key | counter | nonce`. */
 // prettier-ignore
 function chachaCore(
-  s: TArg<Uint32Array>, k: TArg<Uint32Array>, n: TArg<Uint32Array>, out: TArg<Uint32Array>, cnt: number, rounds = 20
+  s: Uint32Array, k: Uint32Array, n: Uint32Array, out: Uint32Array, cnt: number, rounds = 20
 ): void {
   let y00 = s[0], y01 = s[1], y02 = s[2], y03 = s[3], // "expa"   "nd 3"  "2-by"  "te k"
       y04 = k[0], y05 = k[1], y06 = k[2], y07 = k[3], // Key      Key     Key     Key
@@ -131,7 +129,7 @@ function chachaCore(
  */
 // prettier-ignore
 export function hchacha(
-  s: TArg<Uint32Array>, k: TArg<Uint32Array>, i: TArg<Uint32Array>, out: TArg<Uint32Array>
+  s: Uint32Array, k: Uint32Array, i: Uint32Array, out: Uint32Array
 ): void {
   // Runs the shared chachaCore permutation, then subtracts the RFC 8439 feed-forward
   // it applies, recovering the raw permutation words hchacha needs.
@@ -175,7 +173,7 @@ export function hchacha(
  * chacha20orig(key, nonce, new Uint8Array(4));
  * ```
  */
-export const chacha20orig: TRet<XorStream> = /* @__PURE__ */ createCipher(chachaCore, {
+export const chacha20orig: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
   counterRight: false,
   counterLength: 8,
   allowShortKeys: true,
@@ -200,7 +198,7 @@ export const chacha20orig: TRet<XorStream> = /* @__PURE__ */ createCipher(chacha
  * chacha20(key, nonce, new Uint8Array(4));
  * ```
  */
-export const chacha20: TRet<XorStream> = /* @__PURE__ */ createCipher(chachaCore, {
+export const chacha20: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
   counterRight: false,
   counterLength: 4,
   allowShortKeys: false,
@@ -229,7 +227,7 @@ export const chacha20: TRet<XorStream> = /* @__PURE__ */ createCipher(chachaCore
  * xchacha20(key, nonce, new Uint8Array(4));
  * ```
  */
-export const xchacha20: TRet<XorStream> = /* @__PURE__ */ createCipher(chachaCore, {
+export const xchacha20: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
   counterRight: false,
   counterLength: 8,
   extendNonceFn: hchacha,
@@ -255,7 +253,7 @@ export const xchacha20: TRet<XorStream> = /* @__PURE__ */ createCipher(chachaCor
  * chacha8(key, nonce, new Uint8Array(4));
  * ```
  */
-export const chacha8: TRet<XorStream> = /* @__PURE__ */ createCipher(chachaCore, {
+export const chacha8: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
   counterRight: false,
   counterLength: 4,
   rounds: 8,
@@ -280,7 +278,7 @@ export const chacha8: TRet<XorStream> = /* @__PURE__ */ createCipher(chachaCore,
  * chacha12(key, nonce, new Uint8Array(4));
  * ```
  */
-export const chacha12: TRet<XorStream> = /* @__PURE__ */ createCipher(chachaCore, {
+export const chacha12: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
   counterRight: false,
   counterLength: 4,
   rounds: 12,
@@ -295,7 +293,7 @@ export const __TESTS: {
 // RFC 8439 §2.8.1 pad16(x): shared zero block for AAD/ciphertext padding.
 const ZEROS16 = /* @__PURE__ */ new Uint8Array(16);
 // RFC 8439 §2.8 / §2.8.1: aligned inputs add nothing, otherwise append 16-(len%16) zero bytes.
-const updatePadded = (h: ReturnType<typeof poly1305.create>, msg: TArg<Uint8Array>) => {
+const updatePadded = (h: ReturnType<typeof poly1305.create>, msg: Uint8Array) => {
   h.update(msg);
   const leftover = msg.length % 16;
   if (leftover) h.update(ZEROS16.subarray(leftover));
@@ -305,19 +303,15 @@ const updatePadded = (h: ReturnType<typeof poly1305.create>, msg: TArg<Uint8Arra
 // generation only needs 32 zero bytes.
 const ZEROS32 = /* @__PURE__ */ new Uint8Array(32);
 function startTag(
-  fn: TArg<XorStream>,
-  key: TArg<Uint8Array>,
-  nonce: TArg<Uint8Array>,
-  AAD?: TArg<Uint8Array>
+  fn: XorStream,
+  key: Uint8Array,
+  nonce: Uint8Array,
+  AAD?: Uint8Array
 ): ReturnType<typeof poly1305.create> {
   if (AAD !== undefined) abytes(AAD, undefined, 'AAD');
   // RFC 8439 §2.6 / §2.8: derive the Poly1305 one-time key from counter 0,
   // then MAC AAD || pad16(AAD) || ciphertext || pad16(ciphertext) || len(AAD) || len(ciphertext).
-  const authKey = fn(
-    key as TRet<Uint8Array>,
-    nonce as TRet<Uint8Array>,
-    ZEROS32 as TRet<Uint8Array>
-  );
+  const authKey = fn(key, nonce, ZEROS32);
   const h = poly1305.create(authKey);
   clean(authKey);
   if (AAD) updatePadded(h, AAD);
@@ -326,9 +320,9 @@ function startTag(
 
 function finishTag(
   h: ReturnType<typeof poly1305.create>,
-  ciphertext: TArg<Uint8Array>,
+  ciphertext: Uint8Array,
   aadLength: number
-): TRet<Uint8Array> {
+): Uint8Array<ArrayBuffer> {
   const lengths = u64Lengths(ciphertext.length, aadLength, true);
   updatePadded(h, ciphertext);
   h.update(lengths);
@@ -345,13 +339,8 @@ function finishTag(
  * In chacha, authKey can't be computed inside computeTag, it modifies the counter.
  */
 export const _poly1305_aead =
-  (xorStream: TArg<XorStream>) =>
-  (
-    key: TArg<Uint8Array>,
-    nonce: TArg<Uint8Array>,
-    AAD?: TArg<Uint8Array>,
-    ...extra: []
-  ): CipherWithOutput => {
+  (xorStream: XorStream) =>
+  (key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array, ...extra: []): CipherWithOutput => {
     _checkExtraAAD(extra, true);
     // This borrows key/nonce/AAD buffers by reference; mutating them after construction changes
     // future encrypt/decrypt results. Public wrapCipher exports pass an owned nonce copy.
@@ -361,7 +350,7 @@ export const _poly1305_aead =
     const fixAAD = () =>
       AAD === undefined ? undefined : abytes(AAD, undefined, 'AAD').subarray(0, AAD.length);
     return {
-      encrypt(plaintext: TArg<Uint8Array>, output?: TArg<Uint8Array>): TRet<Uint8Array> {
+      encrypt(plaintext: Uint8Array, output?: Uint8Array): Uint8Array<ArrayBuffer> {
         const aad = fixAAD();
         const plength = plaintext.length;
         output = _getPoly1305Output(plength + tagLength, output, key, nonce, aad);
@@ -370,13 +359,7 @@ export const _poly1305_aead =
         const h = startTag(xorStream, key, nonce, aad);
         try {
           oPlain.set(plaintext);
-          xorStream(
-            key as TRet<Uint8Array>,
-            nonce as TRet<Uint8Array>,
-            oPlain as TRet<Uint8Array>,
-            oPlain as TRet<Uint8Array>,
-            1
-          );
+          xorStream(key, nonce, oPlain, oPlain, 1);
         } catch (error) {
           h.destroy();
           throw error;
@@ -384,9 +367,9 @@ export const _poly1305_aead =
         const tag = finishTag(h, oPlain, aad?.length ?? 0);
         output.set(tag, plength); // append tag
         clean(tag);
-        return output as TRet<Uint8Array>;
+        return output as Uint8Array<ArrayBuffer>;
       },
-      decrypt(ciphertext: TArg<Uint8Array>, output?: TArg<Uint8Array>): TRet<Uint8Array> {
+      decrypt(ciphertext: Uint8Array, output?: Uint8Array): Uint8Array<ArrayBuffer> {
         // The tag check consumes AAD before the first plaintext write.
         const aad = fixAAD();
         output = _getPoly1305Output(ciphertext.length - tagLength, output, key, nonce);
@@ -402,15 +385,9 @@ export const _poly1305_aead =
         }
         output.set(ciphertext.subarray(0, -tagLength));
         // Actual decryption
-        xorStream(
-          key as TRet<Uint8Array>,
-          nonce as TRet<Uint8Array>,
-          output as TRet<Uint8Array>,
-          output as TRet<Uint8Array>,
-          1
-        ); // start stream with i=1
+        xorStream(key, nonce, output, output, 1); // start stream with i=1
         clean(tag);
-        return output as TRet<Uint8Array>;
+        return output as Uint8Array<ArrayBuffer>;
       },
     };
   };
@@ -437,7 +414,7 @@ export const _poly1305_aead =
  * cipher.encrypt(new Uint8Array([1, 2, 3]));
  * ```
  */
-export const chacha20poly1305: TRet<ARXCipher & { withAAD: true }> = /* @__PURE__ */ wrapCipher(
+export const chacha20poly1305: ARXCipher & { withAAD: true } = /* @__PURE__ */ wrapCipher(
   { blockSize: 64, nonceLength: 12, tagLength: 16, withAAD: true },
   /* @__PURE__ */ _poly1305_aead(chacha20)
 );
@@ -463,7 +440,7 @@ export const chacha20poly1305: TRet<ARXCipher & { withAAD: true }> = /* @__PURE_
  * cipher.encrypt(new Uint8Array([1, 2, 3]));
  * ```
  */
-export const xchacha20poly1305: TRet<ARXCipher & { withAAD: true }> = /* @__PURE__ */ wrapCipher(
+export const xchacha20poly1305: ARXCipher & { withAAD: true } = /* @__PURE__ */ wrapCipher(
   { blockSize: 64, nonceLength: 24, tagLength: 16, withAAD: true },
   /* @__PURE__ */ _poly1305_aead(xchacha20)
 );
@@ -486,7 +463,7 @@ export const xchacha20poly1305: TRet<ARXCipher & { withAAD: true }> = /* @__PURE
  * prg.randomBytes(8);
  * ```
  */
-export const rngChacha20: TRet<XorPRG> = /* @__PURE__ */ createPRG(chacha20orig, 64, 32, 8);
+export const rngChacha20: XorPRG = /* @__PURE__ */ createPRG(chacha20orig, 64, 32, 8);
 /**
  * Chacha20/8 CSPRNG (cryptographically secure pseudorandom number generator).
  * It's best to limit usage to non-production, non-critical cases: for example, test-only.
@@ -505,4 +482,4 @@ export const rngChacha20: TRet<XorPRG> = /* @__PURE__ */ createPRG(chacha20orig,
  * prg.randomBytes(8);
  * ```
  */
-export const rngChacha8: TRet<XorPRG> = /* @__PURE__ */ createPRG(chacha8, 64, 32, 12);
+export const rngChacha8: XorPRG = /* @__PURE__ */ createPRG(chacha8, 64, 32, 12);

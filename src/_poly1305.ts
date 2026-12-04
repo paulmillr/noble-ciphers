@@ -18,17 +18,13 @@
  * @module
  */
 // prettier-ignore
-import {
-  abytes, aexists, aoutput,
-  clean, copyBytes,
-  wrapMacConstructor, type CMac, type IHash2, type TArg, type TRet
-} from './utils.ts';
+import { abytes, aexists, aoutput, clean, copyBytes, wrapMacConstructor, type CMac, type IHash2 } from './utils.ts';
 
 // A simple-loop reference version (`poly1305_small`) lives in
 // `test/misc/micro-ciphers.ts`, provided for auditability.
 
 // Little-endian 2-byte load used by the Poly1305 limb decomposition.
-function u8to16(a: TArg<Uint8Array>, i: number) {
+function u8to16(a: Uint8Array, i: number) {
   return (a[i++] & 0xff) | ((a[i++] & 0xff) << 8);
 }
 
@@ -60,7 +56,7 @@ export class Poly1305 implements IHash2 {
   protected destroyed = false;
 
   // Can be speed-up using BigUint64Array, at the cost of complexity
-  constructor(key: TArg<Uint8Array>) {
+  constructor(key: Uint8Array) {
     key = copyBytes(abytes(key, 32, 'key'));
     const t0 = u8to16(key, 0);
     const t1 = u8to16(key, 2);
@@ -88,7 +84,7 @@ export class Poly1305 implements IHash2 {
     for (let i = 0; i < 8; i++) this.pad[i] = u8to16(key, 16 + 2 * i);
   }
 
-  private process(data: TArg<Uint8Array>, offset: number, isLast = false) {
+  private process(data: Uint8Array, offset: number, isLast = false) {
     // RFC 8439 §2.5 / §2.5.1 and RFC 7539 §2.5 / §2.5.1 add an extra high
     // bit to every full 16-byte block. The final partial block gets its
     // explicit `1` byte during digestInto(), so `hibit` stays zero there.
@@ -266,7 +262,7 @@ export class Poly1305 implements IHash2 {
     }
     clean(g);
   }
-  update(data: TArg<Uint8Array>): this {
+  update(data: Uint8Array): this {
     aexists(this);
     abytes(data);
     data = copyBytes(data);
@@ -295,7 +291,7 @@ export class Poly1305 implements IHash2 {
     this.destroyed = true;
     clean(this.h, this.r, this.buffer, this.pad);
   }
-  digestInto(out: TArg<Uint8Array>): void {
+  digestInto(out: Uint8Array): void {
     aexists(this);
     aoutput(out, this);
     this.finished = true;
@@ -316,13 +312,13 @@ export class Poly1305 implements IHash2 {
       out[opos++] = h[i] >>> 8;
     }
   }
-  digest(): TRet<Uint8Array> {
+  digest(): Uint8Array<ArrayBuffer> {
     const { buffer, outputLen } = this;
     this.digestInto(buffer);
     // Copy out before destroy() zeroes the internal buffer.
     const res = buffer.slice(0, outputLen);
     this.destroy();
-    return res as TRet<Uint8Array>;
+    return res;
   }
 }
 
@@ -344,7 +340,7 @@ export type CHash = CMac<Poly1305>;
  * poly1305(new Uint8Array(), key);
  * ```
  */
-export const poly1305: TRet<CHash> = /* @__PURE__ */ wrapMacConstructor(
+export const poly1305: CHash = /* @__PURE__ */ wrapMacConstructor(
   32,
-  (key: TArg<Uint8Array>) => new Poly1305(key)
+  (key: Uint8Array) => new Poly1305(key)
 );

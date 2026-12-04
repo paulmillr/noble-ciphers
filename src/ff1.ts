@@ -13,8 +13,6 @@ import {
   isBytes,
   numberToBytesBE,
   type Cipher,
-  type TArg,
-  type TRet,
 } from './utils.ts';
 
 // NIST SP 800-38G §4.3 / §5.1 Algorithm 7: FF1's designated CIPH_K here is AES, so this file
@@ -126,7 +124,7 @@ export const __TESTS: {
   getFF1RadixBytes: typeof getFF1RadixBytes;
 } = /* @__PURE__ */ Object.freeze({ getFF1RadixBytes });
 
-function getRound(radix: number, key: TArg<Uint8Array>, tweak: TArg<Uint8Array>, x: number[]) {
+function getRound(radix: number, key: Uint8Array, tweak: Uint8Array, x: number[]) {
   // This implementation writes [radix]3 as 0x00 || uint16_be(radix), so radix=2^16
   // needs a real 24-bit encoder before it can be supported.
   if (radix < 2 || radix > 2 ** 16 - 1) throw new Error('invalid radix ' + radix);
@@ -230,8 +228,8 @@ function checkFF1Args(extra: unknown[]): void {
  */
 export function FF1(
   radix: number,
-  key: TArg<Uint8Array>,
-  tweak: TArg<Uint8Array> = EMPTY_BUF
+  key: Uint8Array,
+  tweak: Uint8Array = EMPTY_BUF
 ): { encrypt(x: number[]): number[]; decrypt(x: number[]): number[] } {
   anumber(radix, 'radix');
   abytes(key, undefined, 'key');
@@ -272,21 +270,21 @@ export function FF1(
 // Binary wrapper uses little-endian bit order within each byte so bit 0 stays
 // in the first numeral slot for this library-defined byte-array surface.
 const binLE = {
-  encode(bytes: TArg<Uint8Array> | number[]): number[] {
+  encode(bytes: Uint8Array | number[]): number[] {
     const x = [];
     for (let i = 0; i < bytes.length; i++) {
       for (let j = 0, tmp = bytes[i]; j < 8; j++, tmp >>= 1) x.push(tmp & 1);
     }
     return x;
   },
-  decode(b: number[]): TRet<Uint8Array> {
+  decode(b: number[]): Uint8Array<ArrayBuffer> {
     if (!Array.isArray(b) || b.length % 8) throw new Error('Invalid binary string');
     const res = new Uint8Array(b.length / 8);
     for (let i = 0, j = 0; i < res.length; i++) {
       res[i] = b[j++] | (b[j++] << 1) | (b[j++] << 2) | (b[j++] << 3);
       res[i] |= (b[j++] << 4) | (b[j++] << 5) | (b[j++] << 6) | (b[j++] << 7);
     }
-    return res as TRet<Uint8Array>;
+    return res;
   },
 };
 
@@ -306,13 +304,10 @@ const binLE = {
  * ff1.encrypt(new Uint8Array([1, 2, 3]));
  * ```
  */
-export function BinaryFF1(
-  key: TArg<Uint8Array>,
-  tweak: TArg<Uint8Array> = EMPTY_BUF
-): TRet<Cipher> {
+export function BinaryFF1(key: Uint8Array, tweak: Uint8Array = EMPTY_BUF): Cipher {
   const ff1 = FF1(2, key, tweak);
   return {
-    encrypt: (x: TArg<Uint8Array> | number[], ...extra: []): TRet<Uint8Array> => {
+    encrypt: (x: Uint8Array | number[], ...extra: []): Uint8Array<ArrayBuffer> => {
       checkFF1Args(extra);
       if (Array.isArray(x)) {
         aarray<number>(x, 'x', (elm, title) => {
@@ -322,9 +317,9 @@ export function BinaryFF1(
       } else {
         x = abytes(x, undefined, 'x');
       }
-      return binLE.decode(ff1.encrypt(binLE.encode(x))) as TRet<Uint8Array>;
+      return binLE.decode(ff1.encrypt(binLE.encode(x)));
     },
-    decrypt: (x: TArg<Uint8Array> | number[], ...extra: []): TRet<Uint8Array> => {
+    decrypt: (x: Uint8Array | number[], ...extra: []): Uint8Array<ArrayBuffer> => {
       checkFF1Args(extra);
       if (Array.isArray(x)) {
         aarray<number>(x, 'x', (elm, title) => {
@@ -334,7 +329,7 @@ export function BinaryFF1(
       } else {
         x = abytes(x, undefined, 'x');
       }
-      return binLE.decode(ff1.decrypt(binLE.encode(x))) as TRet<Uint8Array>;
+      return binLE.decode(ff1.decrypt(binLE.encode(x)));
     },
-  } as TRet<Cipher>;
+  };
 }
