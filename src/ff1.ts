@@ -3,27 +3,19 @@
  * {@link https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-38G.pdf | NIST 800-38G}.
  * @module
  */
-import { unsafe } from './aes.ts';
-import {
-  aarray,
-  abytes,
-  anumber,
-  bytesToNumberBE,
-  clean,
-  isBytes,
-  numberToBytesBE,
-  type Cipher,
-} from './utils.ts';
+import { _encryptBlock as encryptBlock, _expandKeyLE as expandKeyLE } from './aes.ts';
+import { aarray, abytes, anumber, clean, isBytes, type Cipher } from './utils.ts';
 
 // NIST SP 800-38G §4.3 / §5.1 Algorithm 7: FF1's designated CIPH_K here is AES, so this file
-// reuses the reviewed AES key schedule and single-block encryption helpers.
+// reuses the reviewed AES key schedule and single-block encryption helpers directly
+// (not via `unsafe`, so bundlers can tree-shake unused AES modes).
 // NOTE: no point in inlining encrypt instead of encryptBlock, since BigInt stuff will be slow
-const { expandKeyLE, encryptBlock } = unsafe;
 
 // Format-preserving encryption algorithm (FPE-FF1) specified in
 // {@link https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-38G.pdf | NIST Special Publication 800-38G}.
 
 const BLOCK_LEN = 16;
+const _256n = /* @__PURE__ */ BigInt(256);
 
 // FF1 step 6vi needs mathematical modulo in [0, b); JS `%` is remainder, so decrypt rounds must
 // map negative intermediate values back into that range.
@@ -38,7 +30,7 @@ function mod(a: any, b: any): number | bigint {
 // operands. A digit-at-a-time loop over the entire half-block takes quadratic time.
 const RADIX_LEAF = 64;
 
-function NUMradix(base: bigint, data: number[], start = 0, end = data.length): bigint {
+function NUMradix(base: bigint, data: ArrayLike<number>, start = 0, end = data.length): bigint {
   if (end - start <= RADIX_LEAF) {
     let value = BigInt(0);
     for (let i = start; i < end; i++) value = value * base + BigInt(data[i]);
@@ -129,13 +121,13 @@ function getRound(radix: number, key: Uint8Array, tweak: Uint8Array, x: number[]
   // needs a real 24-bit encoder before it can be supported.
   if (radix < 2 || radix > 2 ** 16 - 1) throw new Error('invalid radix ' + radix);
   // minLen must satisfy both radix**minlen ≥ 100 and minlen ≥ 2.
+  // NOTE: small domains are accepted deliberately. 100 is the original SP 800-38G minimum;
+  // SP 800-38G Rev. 1 raises it to 1,000,000 because of message-recovery attacks on small
+  // domains. Callers who need that margin must enforce radix**length ≥ 1,000,000 themselves.
   let minLen = 0;
   for (let domain = BigInt(1); domain < BigInt(100); domain *= BigInt(radix)) minLen++;
   minLen = Math.max(2, minLen);
   const maxLen = 2 ** 32 - 1;
-  // 2 ≤ minlen ≤ maxlen < 2**32
-  if (2 > minLen || minLen > maxLen || maxLen >= 2 ** 32)
-    throw new Error('Invalid radix: 2 ≤ minlen ≤ maxlen < 2**32');
   if (!Array.isArray(x)) throw new Error('invalid X');
   if (x.length < minLen || x.length > maxLen) throw new Error('X is outside minLen..maxLen bounds');
   // P encodes t in four bytes. Use the same length for Q even with a growable backing buffer.
@@ -170,7 +162,7 @@ function getRound(radix: number, key: Uint8Array, tweak: Uint8Array, x: number[]
   const round = (A: number[], B: number[], i: number, decrypt = false) => {
     // Q = ... || [i]1 || [NUMradix(B)]b.
     PQ[PQ.length - b - 1] = i;
-    if (b) PQ.set(numberToBytesBE(NUMradix(base, B), b), PQ.length - b);
+    if (b) PQ.set(STRradix(_256n, b, NUMradix(base, B)), PQ.length - b);
     // NIST SP 800-38G Algorithm 6 PRF: Y_j = CIPH_K(Y_(j-1) xor X_j) starting from Y_0 = 0^128.
     let r = new Uint8Array(16);
     for (let j = 0; j < PQ.length / BLOCK_LEN; j++) {
@@ -179,13 +171,15 @@ function getRound(radix: number, key: Uint8Array, tweak: Uint8Array, x: number[]
     }
     // Let S be the first d bytes of the following string of ⎡d/16⎤ blocks:
     // R || CIPHK(R ⊕[1]16) || CIPHK(R ⊕[2]16) ...CIPHK(R ⊕[⎡d / 16⎤ – 1]16).
-    let s = Array.from(r);
-    for (let j = 1; s.length < d; j++) {
-      const block = numberToBytesBE(BigInt(j), 16);
+    const blocks = Math.ceil(d / BLOCK_LEN);
+    const s = new Uint8Array(blocks * BLOCK_LEN);
+    s.set(r);
+    for (let j = 1; j < blocks; j++) {
+      const block = Uint8Array.from(STRradix(_256n, 16, BigInt(j)));
       for (let k = 0; k < BLOCK_LEN; k++) block[k] ^= r[k];
-      s.push(...Array.from(encryptBlock(xk, block)));
+      s.set(encryptBlock(xk, block), j * BLOCK_LEN);
     }
-    let y = bytesToNumberBE(Uint8Array.from(s.slice(0, d)));
+    let y = NUMradix(_256n, s.subarray(0, d));
     s.fill(0);
     if (decrypt) y = -y;
     const m = i % 2 === 0 ? u : v;
@@ -306,8 +300,9 @@ const binLE = {
  */
 export function BinaryFF1(key: Uint8Array, tweak: Uint8Array = EMPTY_BUF): Cipher {
   const ff1 = FF1(2, key, tweak);
-  return {
-    encrypt: (x: Uint8Array | number[], ...extra: []): Uint8Array<ArrayBuffer> => {
+  const run =
+    (fn: (x: number[]) => number[]) =>
+    (x: Uint8Array | number[], ...extra: []): Uint8Array<ArrayBuffer> => {
       checkFF1Args(extra);
       if (Array.isArray(x)) {
         aarray<number>(x, 'x', (elm, title) => {
@@ -317,19 +312,7 @@ export function BinaryFF1(key: Uint8Array, tweak: Uint8Array = EMPTY_BUF): Ciphe
       } else {
         x = abytes(x, undefined, 'x');
       }
-      return binLE.decode(ff1.encrypt(binLE.encode(x)));
-    },
-    decrypt: (x: Uint8Array | number[], ...extra: []): Uint8Array<ArrayBuffer> => {
-      checkFF1Args(extra);
-      if (Array.isArray(x)) {
-        aarray<number>(x, 'x', (elm, title) => {
-          anumber(elm, title);
-          if (elm > 255) throw new RangeError(`"${title}" expected byte`);
-        });
-      } else {
-        x = abytes(x, undefined, 'x');
-      }
-      return binLE.decode(ff1.decrypt(binLE.encode(x)));
-    },
-  };
+      return binLE.decode(fn(binLE.encode(x)));
+    };
+  return { encrypt: run(ff1.encrypt), decrypt: run(ff1.decrypt) };
 }

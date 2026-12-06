@@ -17,6 +17,7 @@ import {
   aexists,
   anumber,
   aoutput32,
+  byteSwap,
   clean,
   copyBytes,
   createView,
@@ -55,16 +56,9 @@ const mul2 = (s0: number, s1: number, s2: number, s3: number) => {
   };
 };
 
-// Per-word part of RFC 8452 `ByteReverse`; callers also reverse the 32-bit word order.
-const swapLE = (n: number) =>
-  (((n >>> 0) & 0xff) << 24) |
-  (((n >>> 8) & 0xff) << 16) |
-  (((n >>> 16) & 0xff) << 8) |
-  ((n >>> 24) & 0xff) |
-  0;
 // POLYVAL first applies RFC 8452's per-word byte reversal, then re-normalizes
 // host-endian u32 loads to the little-endian word value `_updateBlock()` expects.
-const swap8IfLE = (n: number) => swap8IfBE(swapLE(n));
+const swap8IfLE = (n: number) => swap8IfBE(byteSwap(n));
 
 /**
  * `mulX_GHASH(ByteReverse(H))` from RFC 8452 Appendix A.
@@ -141,12 +135,10 @@ export class GHASH implements IHash2 {
     // generate table of doubled keys (half of montgomery ladder)
     const doubles: Value[] = [];
     for (let i = 0; i < 128; i++) {
-      doubles.push({ s0: swapLE(k0), s1: swapLE(k1), s2: swapLE(k2), s3: swapLE(k3) });
+      doubles.push({ s0: byteSwap(k0), s1: byteSwap(k1), s2: byteSwap(k2), s3: byteSwap(k3) });
       ({ s0: k0, s1: k1, s2: k2, s3: k3 } = mul2(k0, k1, k2, k3));
     }
     const W = estimateWindow(expectedLength || 1024);
-    if (![1, 2, 4, 8].includes(W))
-      throw new Error('ghash: invalid window size, expected 2, 4 or 8');
     this.W = W;
     const bits = 128; // always 128 bits;
     const windows = bits / W;
@@ -195,6 +187,14 @@ export class GHASH implements IHash2 {
     this.s2 = o2;
     this.s3 = o3;
   }
+  protected _process(b32: Uint32Array, off: number): void {
+    this._updateBlock(
+      swap8IfBE(b32[off]),
+      swap8IfBE(b32[off + 1]),
+      swap8IfBE(b32[off + 2]),
+      swap8IfBE(b32[off + 3])
+    );
+  }
   update(data: Uint8Array): this {
     aexists(this);
     abytes(data);
@@ -202,24 +202,12 @@ export class GHASH implements IHash2 {
     const b32 = u32(data);
     const blocks = Math.floor(data.length / BLOCK_SIZE);
     const left = data.length % BLOCK_SIZE;
-    for (let i = 0; i < blocks; i++) {
-      this._updateBlock(
-        swap8IfBE(b32[i * 4 + 0]),
-        swap8IfBE(b32[i * 4 + 1]),
-        swap8IfBE(b32[i * 4 + 2]),
-        swap8IfBE(b32[i * 4 + 3])
-      );
-    }
+    for (let i = 0; i < blocks; i++) this._process(b32, i * 4);
     if (left) {
       ZEROS16.set(data.subarray(blocks * BLOCK_SIZE));
       // Tail blocks go through the shared ZEROS32 scratch, so they need the same host-endian
       // normalization as full blocks; otherwise segmented GHASH/POLYVAL updates diverge on BE.
-      this._updateBlock(
-        swap8IfBE(ZEROS32[0]),
-        swap8IfBE(ZEROS32[1]),
-        swap8IfBE(ZEROS32[2]),
-        swap8IfBE(ZEROS32[3])
-      );
+      this._process(ZEROS32, 0);
       clean(ZEROS32); // clean tmp buffer
     }
     return this;
@@ -293,52 +281,21 @@ export class Polyval extends GHASH {
       clean(ghKey);
     }
   }
-  update(data: Uint8Array): this {
-    aexists(this);
-    abytes(data);
-    data = copyBytes(data);
-    const b32 = u32(data);
-    const left = data.length % BLOCK_SIZE;
-    const blocks = Math.floor(data.length / BLOCK_SIZE);
-    for (let i = 0; i < blocks; i++) {
-      // RFC 8452 Appendix A feeds `ByteReverse(X_i)` into GHASH, so POLYVAL
-      // reverses the 32-bit word order in addition to the per-word byte swap.
-      this._updateBlock(
-        swap8IfLE(b32[i * 4 + 3]),
-        swap8IfLE(b32[i * 4 + 2]),
-        swap8IfLE(b32[i * 4 + 1]),
-        swap8IfLE(b32[i * 4 + 0])
-      );
-    }
-    if (left) {
-      ZEROS16.set(data.subarray(blocks * BLOCK_SIZE));
-      this._updateBlock(
-        swap8IfLE(ZEROS32[3]),
-        swap8IfLE(ZEROS32[2]),
-        swap8IfLE(ZEROS32[1]),
-        swap8IfLE(ZEROS32[0])
-      );
-      clean(ZEROS32);
-    }
-    return this;
+  protected override _process(b32: Uint32Array, off: number): void {
+    // RFC 8452 Appendix A feeds `ByteReverse(X_i)` into GHASH, so POLYVAL
+    // reverses the 32-bit word order in addition to the per-word byte swap.
+    this._updateBlock(
+      swap8IfLE(b32[off + 3]),
+      swap8IfLE(b32[off + 2]),
+      swap8IfLE(b32[off + 1]),
+      swap8IfLE(b32[off])
+    );
   }
   digestInto(out: Uint8Array): void {
-    aexists(this);
-    // `digestInto(out)` is the no-allocation fast path, so callers must pass a
-    // 32-bit-aligned buffer before we reinterpret the output prefix with `u32(view)`.
-    aoutput32(out, this);
-    this.finished = true;
+    super.digestInto(out);
     // RFC 8452 Appendix A maps POLYVAL output back through `ByteReverse(...)`.
     // `digestInto()` follows the relaxed `aoutput()` contract, so only out[0..15] may be touched.
-    const view = out.subarray(0, this.outputLen);
-    const { s0, s1, s2, s3 } = this;
-    const o32 = u32(view);
-    o32[0] = s0;
-    o32[1] = s1;
-    o32[2] = s2;
-    o32[3] = s3;
-    swap32IfBE(o32);
-    view.reverse();
+    out.subarray(0, this.outputLen).reverse();
   }
 }
 

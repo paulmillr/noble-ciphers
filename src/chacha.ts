@@ -16,8 +16,8 @@
  *
  * @module
  */
-import { type XorPRG, createCipher, createPRG, _getPoly1305Output, rotl } from './_arx.ts';
-import { poly1305 } from './_poly1305.ts';
+import { type XorPRG, _createCipher, createPRG, _getPoly1305Output, rotl } from './_arx.ts';
+import { Poly1305 } from './_poly1305.ts';
 import {
   type ARXCipher,
   type CipherWithOutput,
@@ -173,11 +173,12 @@ export function hchacha(
  * chacha20orig(key, nonce, new Uint8Array(4));
  * ```
  */
-export const chacha20orig: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
-  counterRight: false,
-  counterLength: 8,
-  allowShortKeys: true,
-});
+export const chacha20orig: XorStream = /* @__PURE__ */ _createCipher(
+  chachaCore,
+  true,
+  undefined,
+  8
+);
 /**
  * ChaCha stream cipher. Conforms to RFC 8439 (IETF, TLS). 12-byte nonce, 4-byte counter.
  * With smaller nonce, it's not safe to make it random (CSPRNG), due to collision chance.
@@ -198,11 +199,7 @@ export const chacha20orig: XorStream = /* @__PURE__ */ createCipher(chachaCore, 
  * chacha20(key, nonce, new Uint8Array(4));
  * ```
  */
-export const chacha20: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
-  counterRight: false,
-  counterLength: 4,
-  allowShortKeys: false,
-});
+export const chacha20: XorStream = /* @__PURE__ */ _createCipher(chachaCore, false, undefined, 4);
 
 /**
  * XChaCha eXtended-nonce ChaCha. With 24-byte nonce, it's safe to make it random (CSPRNG).
@@ -227,12 +224,7 @@ export const chacha20: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
  * xchacha20(key, nonce, new Uint8Array(4));
  * ```
  */
-export const xchacha20: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
-  counterRight: false,
-  counterLength: 8,
-  extendNonceFn: hchacha,
-  allowShortKeys: false,
-});
+export const xchacha20: XorStream = /* @__PURE__ */ _createCipher(chachaCore, false, hchacha, 8);
 
 /**
  * Reduced 8-round chacha, described in original paper.
@@ -253,11 +245,14 @@ export const xchacha20: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
  * chacha8(key, nonce, new Uint8Array(4));
  * ```
  */
-export const chacha8: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
-  counterRight: false,
-  counterLength: 4,
-  rounds: 8,
-});
+export const chacha8: XorStream = /* @__PURE__ */ _createCipher(
+  chachaCore,
+  false,
+  undefined,
+  4,
+  false,
+  8
+);
 
 /**
  * Reduced 12-round chacha, described in original paper.
@@ -278,11 +273,14 @@ export const chacha8: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
  * chacha12(key, nonce, new Uint8Array(4));
  * ```
  */
-export const chacha12: XorStream = /* @__PURE__ */ createCipher(chachaCore, {
-  counterRight: false,
-  counterLength: 4,
-  rounds: 12,
-});
+export const chacha12: XorStream = /* @__PURE__ */ _createCipher(
+  chachaCore,
+  false,
+  undefined,
+  4,
+  false,
+  12
+);
 
 // Test-only hook: exposes the unrolled production core so tests can compare it
 // with the simple/reference core from `test/misc/micro-ciphers.ts`.
@@ -293,7 +291,7 @@ export const __TESTS: {
 // RFC 8439 §2.8.1 pad16(x): shared zero block for AAD/ciphertext padding.
 const ZEROS16 = /* @__PURE__ */ new Uint8Array(16);
 // RFC 8439 §2.8 / §2.8.1: aligned inputs add nothing, otherwise append 16-(len%16) zero bytes.
-const updatePadded = (h: ReturnType<typeof poly1305.create>, msg: Uint8Array) => {
+const updatePadded = (h: Poly1305, msg: Uint8Array) => {
   h.update(msg);
   const leftover = msg.length % 16;
   if (leftover) h.update(ZEROS16.subarray(leftover));
@@ -302,24 +300,19 @@ const updatePadded = (h: ReturnType<typeof poly1305.create>, msg: Uint8Array) =>
 // RFC 8439 §2.6.1 poly1305_key_gen returns `block[0..31]`, so AEAD key
 // generation only needs 32 zero bytes.
 const ZEROS32 = /* @__PURE__ */ new Uint8Array(32);
-function startTag(
-  fn: XorStream,
-  key: Uint8Array,
-  nonce: Uint8Array,
-  AAD?: Uint8Array
-): ReturnType<typeof poly1305.create> {
+function startTag(fn: XorStream, key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array): Poly1305 {
   if (AAD !== undefined) abytes(AAD, undefined, 'AAD');
   // RFC 8439 §2.6 / §2.8: derive the Poly1305 one-time key from counter 0,
   // then MAC AAD || pad16(AAD) || ciphertext || pad16(ciphertext) || len(AAD) || len(ciphertext).
   const authKey = fn(key, nonce, ZEROS32);
-  const h = poly1305.create(authKey);
+  const h = new Poly1305(authKey);
   clean(authKey);
   if (AAD) updatePadded(h, AAD);
   return h;
 }
 
 function finishTag(
-  h: ReturnType<typeof poly1305.create>,
+  h: Poly1305,
   ciphertext: Uint8Array,
   aadLength: number
 ): Uint8Array<ArrayBuffer> {
@@ -383,7 +376,7 @@ export const _poly1305_aead =
           clean(tag);
           throw new Error('invalid tag');
         }
-        output.set(ciphertext.subarray(0, -tagLength));
+        output.set(data);
         // Actual decryption
         xorStream(key, nonce, output, output, 1); // start stream with i=1
         clean(tag);

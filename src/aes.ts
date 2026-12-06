@@ -19,7 +19,7 @@
  * and {@link https://csrc.nist.gov/csrc/media/projects/cryptographic-standards-and-guidelines/documents/aes-development/rijndael-ammended.pdf | original proposal}.
  * @module
  */
-import { ghash, polyval } from './_polyval.ts';
+import { GHASH, Polyval } from './_polyval.ts';
 // prettier-ignore
 import { abool, abytes, aexists, anumber, aoutput32, byteSwap, _checkExtraAAD, checkOpts, clean, complexOverlapBytes, concatBytes, copyBytes, createView, equalBytes, getOutput, isAligned32, isLE, overlapBytes, swap32IfBE, swap8IfBE, u32, u64Lengths, u8, wrapCipher, wrapMacConstructor, type Cipher, type CipherWithOutput, type CMac, type IHash2, type PRG, type Uint8ArrayBuffer } from './utils.ts';
 
@@ -447,6 +447,30 @@ function ctr32(
   return dst as Uint8Array<ArrayBuffer>;
 }
 
+function processCtr(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  buf: Uint8Array,
+  dst?: Uint8Array
+): Uint8Array<ArrayBuffer> {
+  abytes(buf);
+  if (dst !== undefined) {
+    abytes(dst);
+    // Optional output buffers must stay 4-byte aligned because
+    // ctrCounter() reinterprets them as Uint32Array words.
+    if (!isAligned32(dst)) throw new Error('unaligned destination');
+  }
+  const xk = expandKeyLE(key);
+  // Public CTR keeps caller nonce bytes immutable even though ctrCounter()
+  // advances the live 16-byte counter block in place.
+  const n = copyBytes(nonce); // align + avoid changing
+  const toClean = [xk, n];
+  if (!isAligned32(buf)) toClean.push((buf = copyBytes(buf)));
+  const out = ctrCounter(xk, n, buf, dst);
+  clean(...toClean);
+  return out;
+}
+
 /**
  * **CTR** (Counter Mode): turns a block cipher into a stream cipher using a
  * full 16-byte counter block.
@@ -472,27 +496,10 @@ export const ctr: ((key: Uint8Array, nonce: Uint8Array) => CipherWithOutput) & {
 } = /* @__PURE__ */ wrapCipher(
   { blockSize: 16, nonceLength: 16 },
   function aesctr(key: Uint8Array, nonce: Uint8Array): CipherWithOutput {
-    function processCtr(buf: Uint8Array, dst?: Uint8Array): Uint8Array<ArrayBuffer> {
-      abytes(buf);
-      if (dst !== undefined) {
-        abytes(dst);
-        // Optional output buffers must stay 4-byte aligned because
-        // ctrCounter() reinterprets them as Uint32Array words.
-        if (!isAligned32(dst)) throw new Error('unaligned destination');
-      }
-      const xk = expandKeyLE(key);
-      // Public CTR keeps caller nonce bytes immutable even though ctrCounter()
-      // advances the live 16-byte counter block in place.
-      const n = copyBytes(nonce); // align + avoid changing
-      const toClean = [xk, n];
-      if (!isAligned32(buf)) toClean.push((buf = copyBytes(buf)));
-      const out = ctrCounter(xk, n, buf, dst);
-      clean(...toClean);
-      return out;
-    }
     return {
-      encrypt: (plaintext: Uint8Array, dst?: Uint8Array) => processCtr(plaintext, dst),
-      decrypt: (ciphertext: Uint8Array, dst?: Uint8Array) => processCtr(ciphertext, dst),
+      encrypt: (plaintext: Uint8Array, dst?: Uint8Array) => processCtr(key, nonce, plaintext, dst),
+      decrypt: (ciphertext: Uint8Array, dst?: Uint8Array) =>
+        processCtr(key, nonce, ciphertext, dst),
     };
   }
 );
@@ -876,14 +883,14 @@ export const cfb: ((key: Uint8Array, iv: Uint8Array) => CipherWithOutput) & {
 // GHASH/POLYVAL pad each call to block boundaries, so the chunks must match the
 // spec-defined segments instead of arbitrary concatenation boundaries.
 function computeTag(
-  fn: typeof ghash,
+  Cls: typeof GHASH,
   isLE: boolean,
   key: Uint8Array,
   data: Uint8Array,
   AAD?: Uint8Array
 ): Uint8Array<ArrayBuffer> {
   const aadLength = AAD ? AAD.length : 0;
-  const h = fn.create(key, data.length + aadLength);
+  const h = new Cls(key, data.length + aadLength);
   if (AAD) h.update(AAD);
   // u64Lengths() takes (dataBits, aadBits) but still serializes the final
   // block as len(AAD) || len(data), matching both GCM and GCM-SIV.
@@ -938,7 +945,7 @@ export const gcm: ((key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array) => Cip
       tagMask: Uint8Array,
       data: Uint8Array
     ): Uint8Array<ArrayBuffer> {
-      const tag = computeTag(ghash, false, authKey, data, AAD);
+      const tag = computeTag(GHASH, false, authKey, data, AAD);
       for (let i = 0; i < tagMask.length; i++) tag[i] ^= tagMask[i];
       return tag;
     }
@@ -958,7 +965,7 @@ export const gcm: ((key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array) => Cip
         // update(nonce).update(nonceLen) realizes
         // IV || 0^s || 0^64 || [len(IV)]_64 for non-96-bit nonces.
         // ghash(nonce || u64be(0) || u64be(nonceLen*8))
-        const g = ghash.create(authKey).update(nonce).update(nonceLen);
+        const g = new GHASH(authKey).update(nonce).update(nonceLen);
         g.digestInto(counter); // digestInto doesn't trigger '.destroy'
         g.destroy();
       }
@@ -1096,7 +1103,7 @@ export const gcmsiv: ((key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array) => 
       authKey: Uint8Array,
       data: Uint8Array
     ): Uint8Array<ArrayBuffer> {
-      const tag = computeTag(polyval, true, authKey, data, AAD);
+      const tag = computeTag(Polyval, true, authKey, data, AAD);
       // Compute the expected tag by XORing S_s and the nonce, clearing the
       // most significant bit of the last byte and encrypting with the
       // message-encryption key.
@@ -1443,7 +1450,7 @@ class _AesCtrDRBG implements PRG {
   private reseedCnt: number;
   private destroyed = false;
   constructor(keyLen: number, seed: Uint8Array, personalization?: Uint8Array) {
-    this.blockLen = ctr.blockSize;
+    this.blockLen = BLOCK_SIZE;
     const keyLenBytes = keyLen / 8;
     const nonceLen = 16;
     // Store the full seedlen state as key || V so CTR_DRBG_Update-style steps
@@ -1459,7 +1466,7 @@ class _AesCtrDRBG implements PRG {
   }
   private update(data?: Uint8Array) {
     // cannot re-use state here, because we will wipe current key
-    ctr(this.key, this.nonce).encrypt(new Uint8Array(this.state.length), this.state);
+    processCtr(this.key, this.nonce, new Uint8Array(this.state.length), this.state);
     if (data) {
       abytes(data);
       // CTR_DRBG without a derivation function pads shorter additional_input
@@ -1509,7 +1516,7 @@ class _AesCtrDRBG implements PRG {
       if (info.length) this.update(info);
     }
     const res = new Uint8Array(len);
-    ctr(this.key, this.nonce).encrypt(res, res);
+    processCtr(this.key, this.nonce, res, res);
     incBytes(this.nonce, false, Math.ceil(len / this.blockLen));
     this.update(info);
     this.reseedCnt++;
@@ -1832,6 +1839,10 @@ export const cmac: CMac<_CMAC> = /* @__PURE__ */ wrapMacConstructor(
  * @param strings - Array of byte arrays to process
  * @returns 128-bit synthetic IV
  */
+function cmacOne(msg: Uint8Array, key: Uint8Array): Uint8Array<ArrayBuffer> {
+  return new _CMAC(key).update(msg).digest();
+}
+
 function s2v(key: Uint8Array, strings: Uint8Array[]): Uint8Array<ArrayBuffer> {
   validateKeyLength(key);
   const len = strings.length;
@@ -1841,23 +1852,23 @@ function s2v(key: Uint8Array, strings: Uint8Array[]): Uint8Array<ArrayBuffer> {
     throw new Error('s2v: expected <= 127 inputs');
   }
 
-  if (len === 0) return cmac(ONE_BLOCK, key);
+  if (len === 0) return cmacOne(ONE_BLOCK, key);
 
   // D = AES-CMAC(K, <zero>)
-  let d = cmac(EMPTY_BLOCK, key);
+  let d = cmacOne(EMPTY_BLOCK, key);
 
   // for i = 1 to n-1 do
   //   D = dbl(D) xor AES-CMAC(K, Si)
   for (let i = 0; i < len - 1; i++) {
     dbl(d);
-    const cmacResult = cmac(strings[i], key);
+    const cmacResult = cmacOne(strings[i], key);
     xorBlock(d, cmacResult);
     clean(cmacResult);
   }
 
   const s_n = strings[len - 1];
-  // Earlier components are validated through cmac(...); validate the final one explicitly because
-  // the Uint8Array.from()/set() paths below would otherwise coerce array-like inputs silently.
+  // Earlier components are validated through cmacOne(...); validate the final one explicitly so
+  // the Uint8Array.from()/set() paths below cannot coerce array-like inputs silently.
   abytes(s_n);
   let t: Uint8Array;
 
@@ -1877,7 +1888,7 @@ function s2v(key: Uint8Array, strings: Uint8Array[]): Uint8Array<ArrayBuffer> {
   }
 
   // V = AES-CMAC(K, T)
-  const result = cmac(t, key);
+  const result = cmacOne(t, key);
   clean(d, t);
   return result;
 }
@@ -1962,7 +1973,7 @@ export const aessiv: ((key: Uint8Array, ...AAD: Uint8Array[]) => Cipher) & {
         q[12] &= 0x7f;
 
         // encrypt:
-        const c = ctr(k2, q).encrypt(plaintext);
+        const c = processCtr(k2, q, plaintext);
 
         return concatBytes(v, c);
       },
@@ -1978,7 +1989,7 @@ export const aessiv: ((key: Uint8Array, ...AAD: Uint8Array[]) => Cipher) & {
         q[12] &= 0x7f;
 
         // decrypt:
-        const p = ctr(k2, q).decrypt(c);
+        const p = processCtr(k2, q, c);
 
         // verify tag:
         const t = s2v(k1, [...AAD, p]);
@@ -2028,6 +2039,8 @@ export const unsafe: {
   xorend,
   s2v,
 });
+
+export { expandKeyLE as _expandKeyLE, encryptBlock as _encryptBlock };
 
 export const __TESTS: { incBytes: typeof incBytes } = /* @__PURE__ */ Object.freeze({
   incBytes: incBytes,

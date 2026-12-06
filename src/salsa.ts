@@ -17,8 +17,8 @@
  *   and {@link https://cr.yp.to/snuffle.html | website}.
  * @module
  */
-import { createCipher, _getPoly1305Output, rotl } from './_arx.ts';
-import { poly1305 } from './_poly1305.ts';
+import { _createCipher, _getPoly1305Output, rotl } from './_arx.ts';
+import { Poly1305 } from './_poly1305.ts';
 import {
   abytes,
   clean,
@@ -159,10 +159,13 @@ export function hsalsa(
  * salsa20(key, nonce, new Uint8Array([1, 2, 3, 4]));
  * ```
  */
-export const salsa20: XorStream = /* @__PURE__ */ createCipher(salsaCore, {
-  allowShortKeys: true,
-  counterRight: true,
-});
+export const salsa20: XorStream = /* @__PURE__ */ _createCipher(
+  salsaCore,
+  true,
+  undefined,
+  8,
+  true
+);
 
 /**
  * XSalsa20 extended-nonce salsa.
@@ -185,10 +188,7 @@ export const salsa20: XorStream = /* @__PURE__ */ createCipher(salsaCore, {
  * xsalsa20(key, nonce, new Uint8Array([1, 2, 3, 4]));
  * ```
  */
-export const xsalsa20: XorStream = /* @__PURE__ */ createCipher(salsaCore, {
-  counterRight: true,
-  extendNonceFn: hsalsa,
-});
+export const xsalsa20: XorStream = /* @__PURE__ */ _createCipher(salsaCore, false, hsalsa, 8, true);
 
 // Test-only hook: exposes the unrolled production core so tests can compare it
 // with the simple/reference core from `test/misc/micro-ciphers.ts`.
@@ -245,7 +245,7 @@ export const xsalsa20poly1305: ARXCipher = /* @__PURE__ */ wrapCipher(
         clean(authKey);
         // output = stream ^ output; authKey = stream ^ zeros(32)
         xsalsa20(key, nonce, output, output);
-        const tag = poly1305(ciphPlaintext, authKey);
+        const tag = new Poly1305(authKey).update(ciphPlaintext).digest();
         output.set(tag, 16);
         // Clean up auth-key remnants and the temporary tag copy.
         clean(output.subarray(0, 16), tag);
@@ -268,7 +268,7 @@ export const xsalsa20poly1305: ARXCipher = /* @__PURE__ */ wrapCipher(
         // authKey is produced by xoring the scratch area with zeros.
         clean(tmp);
         const authKey = xsalsa20(key, nonce, tmp, tmp);
-        const tag = poly1305(ciphPlaintext, authKey);
+        const tag = new Poly1305(authKey).update(ciphPlaintext).digest();
         if (!equalBytes(passedTag, tag)) {
           clean(output);
           throw new Error('invalid tag');

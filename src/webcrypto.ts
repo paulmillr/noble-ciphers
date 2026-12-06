@@ -7,7 +7,6 @@
  */
 import {
   abytes,
-  anumber,
   _checkExtraAAD,
   clean,
   _consumeEncryption,
@@ -54,6 +53,30 @@ function snapshotCryptParams(cryptParams: any): {
   return { params, buffers };
 }
 
+async function runOp(
+  op: 'encrypt' | 'decrypt',
+  key: Uint8Array,
+  keyParams: any,
+  cryptParams: any,
+  data: Uint8Array
+): Promise<Uint8Array<ArrayBuffer>> {
+  const cr = getWebcryptoSubtle();
+  // Snapshot the small operation state before the first await. Otherwise key import leaves a
+  // window where callers can accidentally collapse several operations onto a reused nonce.
+  const opKey = copyBytes(key);
+  let buffers: Uint8Array[] = [];
+  try {
+    const snapshot = snapshotCryptParams(cryptParams);
+    buffers = snapshot.buffers;
+    // Non-extractable: the ephemeral CryptoKey is only used for this operation,
+    // so there is no reason to allow exportKey() on it.
+    const iKey = await cr.importKey('raw', opKey, keyParams, false, [op]);
+    return new Uint8Array(await cr[op](snapshot.params, iKey, data));
+  } finally {
+    clean(opKey, ...buffers);
+  }
+}
+
 /**
  * Internal webcrypto utils. Can be overridden if crypto.subtle is not present,
  * for example in React Native.
@@ -61,69 +84,19 @@ function snapshotCryptParams(cryptParams: any): {
  * cache `CryptoKey` objects between operations.
  */
 export const utils: WebcryptoUtils = {
-  async encrypt(
-    key: Uint8Array,
-    keyParams: any,
-    cryptParams: any,
-    plaintext: Uint8Array
-  ): Promise<Uint8Array<ArrayBuffer>> {
-    const cr = getWebcryptoSubtle();
-    // Snapshot the small operation state before the first await. Otherwise key import leaves a
-    // window where callers can accidentally collapse several operations onto a reused nonce.
-    const opKey = copyBytes(key);
-    let buffers: Uint8Array[] = [];
-    try {
-      const snapshot = snapshotCryptParams(cryptParams);
-      buffers = snapshot.buffers;
-      // Non-extractable: the ephemeral CryptoKey is only used for this operation,
-      // so there is no reason to allow exportKey() on it.
-      const iKey = await cr.importKey('raw', opKey, keyParams, false, ['encrypt']);
-      const ciphertext = await cr.encrypt(snapshot.params, iKey, plaintext);
-      return new Uint8Array(ciphertext);
-    } finally {
-      clean(opKey, ...buffers);
-    }
-  },
-  async decrypt(
-    key: Uint8Array,
-    keyParams: any,
-    cryptParams: any,
-    ciphertext: Uint8Array
-  ): Promise<Uint8Array<ArrayBuffer>> {
-    const cr = getWebcryptoSubtle();
-    const opKey = copyBytes(key);
-    let buffers: Uint8Array[] = [];
-    try {
-      const snapshot = snapshotCryptParams(cryptParams);
-      buffers = snapshot.buffers;
-      // Non-extractable, same as encrypt() above.
-      const iKey = await cr.importKey('raw', opKey, keyParams, false, ['decrypt']);
-      const plaintext = await cr.decrypt(snapshot.params, iKey, ciphertext);
-      return new Uint8Array(plaintext);
-    } finally {
-      clean(opKey, ...buffers);
-    }
-  },
+  encrypt: (key, keyParams, cryptParams, plaintext) =>
+    runOp('encrypt', key, keyParams, cryptParams, plaintext),
+  decrypt: (key, keyParams, cryptParams, ciphertext) =>
+    runOp('decrypt', key, keyParams, cryptParams, ciphertext),
 };
 
-const mode = {
-  CBC: 'AES-CBC',
-  CTR: 'AES-CTR',
-  GCM: 'AES-GCM',
-} as const;
-type BlockMode = (typeof mode)[keyof typeof mode];
+type BlockMode = 'AES-CBC' | 'AES-CTR' | 'AES-GCM';
 
 function getCryptParams(algo: BlockMode, nonce: Uint8Array, AAD?: Uint8Array) {
-  if (algo === mode.CBC) return { name: mode.CBC, iv: nonce };
   // WebCrypto allows 1..128 counter bits; use the full block to match sync ctr() / Node CTR wrap.
-  if (algo === mode.CTR) return { name: mode.CTR, counter: nonce, length: 128 };
-  if (algo === mode.GCM) {
-    // Rely on the backend default tag length (128 bits) instead of setting it explicitly.
-    if (AAD) return { name: mode.GCM, iv: nonce, additionalData: AAD };
-    else return { name: mode.GCM, iv: nonce };
-  }
-
-  throw new Error('unknown aes block mode');
+  if (algo === 'AES-CTR') return { name: algo, counter: nonce, length: 128 };
+  // For GCM, rely on the backend default tag length (128 bits) instead of setting it explicitly.
+  return AAD ? { name: algo, iv: nonce, additionalData: AAD } : { name: algo, iv: nonce };
 }
 
 function generate(
@@ -135,7 +108,6 @@ function generate(
   nonceLength: number;
   withAAD?: true;
 } {
-  anumber(nonceLength);
   const res = (key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array, ...extra: []): AsyncCipher => {
     abytes(key, undefined, 'key');
     abytes(nonce, undefined, 'nonce');
@@ -154,14 +126,17 @@ function generate(
     const keyParams = { name: algo, length: key.length * 8 };
     const cryptParams = getCryptParams(algo, copyBytes(nonce), AAD);
     let consumed = false;
+    const check = (data: Uint8Array, output: unknown) => {
+      abytes(data, undefined, 'data');
+      if (output !== undefined) throw new TypeError('cipher output not supported');
+    };
     return {
       // keyLength,
       encrypt(
         plaintext: Uint8Array,
         output: unknown = undefined
       ): Promise<Uint8Array<ArrayBuffer>> {
-        abytes(plaintext, undefined, 'data');
-        if (output !== undefined) throw new TypeError('cipher output not supported');
+        check(plaintext, output);
         consumed = _consumeEncryption(consumed);
         return utils.encrypt(key, keyParams, cryptParams, plaintext);
       },
@@ -169,8 +144,7 @@ function generate(
         ciphertext: Uint8Array,
         output: unknown = undefined
       ): Promise<Uint8Array<ArrayBuffer>> {
-        abytes(ciphertext, undefined, 'data');
-        if (output !== undefined) throw new TypeError('cipher output not supported');
+        check(ciphertext, output);
         return utils.decrypt(key, keyParams, cryptParams, ciphertext);
       },
     };
@@ -207,7 +181,7 @@ function generate(
 export const cbc: ((key: Uint8Array, iv: Uint8Array) => AsyncCipher) & {
   blockSize: number;
   nonceLength: number;
-} = /* @__PURE__ */ (() => generate(mode.CBC, 16))();
+} = /* @__PURE__ */ generate('AES-CBC', 16);
 /**
  * AES-CTR implemented with WebCrypto.
  * Uses WebCrypto's full 128-bit counter-length setting so the whole
@@ -230,7 +204,7 @@ export const cbc: ((key: Uint8Array, iv: Uint8Array) => AsyncCipher) & {
 export const ctr: ((key: Uint8Array, nonce: Uint8Array) => AsyncCipher) & {
   blockSize: number;
   nonceLength: number;
-} = /* @__PURE__ */ (() => generate(mode.CTR, 16))();
+} = /* @__PURE__ */ generate('AES-CTR', 16);
 /**
  * AES-GCM implemented with WebCrypto.
  * AAD type normalization and nonce-shape enforcement beyond raw bytes are left
@@ -255,16 +229,15 @@ export const gcm: ((key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array) => Asy
   blockSize: number;
   nonceLength: number;
   withAAD: true;
-} = /* @__PURE__ */ (() =>
-  generate(mode.GCM, 12, true) as ((
-    key: Uint8Array,
-    nonce: Uint8Array,
-    AAD?: Uint8Array
-  ) => AsyncCipher) & {
-    blockSize: number;
-    nonceLength: number;
-    withAAD: true;
-  })();
+} = /* @__PURE__ */ generate('AES-GCM', 12, true) as ((
+  key: Uint8Array,
+  nonce: Uint8Array,
+  AAD?: Uint8Array
+) => AsyncCipher) & {
+  blockSize: number;
+  nonceLength: number;
+  withAAD: true;
+};
 
 // // Type tests
 // import { siv, gcm, ctr, ecb, cbc } from '../aes.ts';
