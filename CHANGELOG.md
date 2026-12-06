@@ -1,5 +1,22 @@
 # Changelog for noble-ciphers
 
+## 2.5.0 (2026-12-06)
+
+Massive speed-up of Poly1305-based AEADs: up to 3.9x!
+
+Poly1305 hot loops are now unrolled. The unrolled code is generated reproducibly by
+`test/misc/unrolled-poly1305.js`, so the source stays auditable. Bundle size changes:
+chacha got 13% larger (+700 bytes gzipped).
+
+- chacha20poly1305: 3.3x on 64B (2817 → 846 ns), 1.8x on 1MB (332 → 613 MB/s)
+- xchacha20poly1305: 3.9x on 64B (3557 → 912 ns), 1.9x on 1MB (331 → 615 MB/s)
+- xsalsa20poly1305: 1.8x on 1MB (320 → 561 MB/s)
+
+Fix many minor issues (nothing high-severity), including stricter checks for output
+buffers overlapping key, nonce or AAD. Reported by Anthropic and Openvuln.
+
+Require TypeScript 5.7+.
+
 ## 2.4.0 (2026-08-27)
 
 - ChaCha / Salsa: reject output buffers that partially overlap unread input

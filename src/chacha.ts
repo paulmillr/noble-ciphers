@@ -17,7 +17,7 @@
  * @module
  */
 import { type XorPRG, _createCipher, createPRG, _getPoly1305Output, rotl } from './_arx.ts';
-import { Poly1305 } from './_poly1305.ts';
+import { _polyBlocks2Way, _polyFinalize, _polyInitKey, _polyStep1 } from './_poly1305.ts';
 import {
   type ARXCipher,
   type CipherWithOutput,
@@ -27,8 +27,9 @@ import {
   clean,
   equalBytes,
   isLE,
+  overlapBytes,
   swap32IfBE,
-  u64Lengths,
+  u32,
   wrapCipher,
 } from './utils.ts';
 
@@ -288,40 +289,246 @@ export const __TESTS: {
   chachaCore: typeof chachaCore;
 } = /* @__PURE__ */ Object.freeze({ chachaCore });
 
-// RFC 8439 §2.8.1 pad16(x): shared zero block for AAD/ciphertext padding.
-const ZEROS16 = /* @__PURE__ */ new Uint8Array(16);
-// RFC 8439 §2.8 / §2.8.1: aligned inputs add nothing, otherwise append 16-(len%16) zero bytes.
-const updatePadded = (h: Poly1305, msg: Uint8Array) => {
-  h.update(msg);
-  const leftover = msg.length % 16;
-  if (leftover) h.update(ZEROS16.subarray(leftover));
-};
-
-// RFC 8439 §2.6.1 poly1305_key_gen returns `block[0..31]`, so AEAD key
+// Fused RFC 8439 ChaCha20-Poly1305 / XChaCha20-Poly1305 scratch state.
+// Reuses `chachaCore` directly (deriving HChaCha20 once, generating the block-0 Poly1305 OTK
+// into scratch, and streaming full blocks through `_polyBlocks2Way`). Wiped in `finally`.
+const SIGMA32 = /* @__PURE__ */ Uint32Array.of(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574);
+const AEAD_K = /* @__PURE__ */ new Uint32Array(8);
+const AEAD_N = /* @__PURE__ */ new Uint32Array(3);
+const AEAD_I = /* @__PURE__ */ new Uint32Array(4);
+const AEAD_I1 = /* @__PURE__ */ (() => AEAD_I.subarray(1))();
+const BLK_U8 = /* @__PURE__ */ new Uint8Array(64);
+const BLK_U32 = /* @__PURE__ */ (() => new Uint32Array(BLK_U8.buffer))();
+const CHUNK_U8 = /* @__PURE__ */ new Uint8Array(4096);
+const CHUNK_I32 = /* @__PURE__ */ (() => new Int32Array(CHUNK_U8.buffer))();
+const POLY_ST = /* @__PURE__ */ new Float64Array(18);
+const POLY_PAD = /* @__PURE__ */ new Uint32Array(4);
+const TAG_BUF = /* @__PURE__ */ new Uint8Array(16);
+// RFC 8439 §2.6.1 poly1305_key_gen returns `block[0..31]`, so generic AEAD key
 // generation only needs 32 zero bytes.
 const ZEROS32 = /* @__PURE__ */ new Uint8Array(32);
-function startTag(fn: XorStream, key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array): Poly1305 {
-  if (AAD !== undefined) abytes(AAD, undefined, 'AAD');
-  // RFC 8439 §2.6 / §2.8: derive the Poly1305 one-time key from counter 0,
-  // then MAC AAD || pad16(AAD) || ciphertext || pad16(ciphertext) || len(AAD) || len(ciphertext).
-  const authKey = fn(key, nonce, ZEROS32);
-  const h = new Poly1305(authKey);
-  clean(authKey);
-  if (AAD) updatePadded(h, AAD);
-  return h;
+
+function i32le(b: Uint8Array, i: number): number {
+  return b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24);
 }
 
-function finishTag(
-  h: Poly1305,
-  ciphertext: Uint8Array,
-  aadLength: number
-): Uint8Array<ArrayBuffer> {
-  const lengths = u64Lengths(ciphertext.length, aadLength, true);
-  updatePadded(h, ciphertext);
-  h.update(lengths);
-  const res = h.digest();
-  clean(lengths);
-  return res;
+// Payload blocks use counters 1..0xfffffffe; block 0 is the Poly1305 key. Same strict non-wrap
+// policy as MAX_COUNTER in `_arx.ts`: one more block would need counter 0xffffffff, and past
+// that the 32-bit counter wraps and reuses block 0 as keystream.
+const MAX_AEAD_LENGTH = 0xfffffffe * 64;
+function checkAeadLength(len: number): void {
+  if (len > MAX_AEAD_LENGTH) throw new Error('arx: counter overflow');
+}
+
+function loadAeadKeyNonce(key: Uint8Array, nonce: Uint8Array, isX: boolean): void {
+  if (key.length !== 32) abytes(key, 32, 'arx key');
+  for (let i = 0; i < 8; i++) AEAD_K[i] = i32le(key, i * 4);
+  if (isX) {
+    if (nonce.length !== 24) throw new Error('arx: extended nonce must be 24 bytes');
+    for (let i = 0; i < 4; i++) AEAD_I[i] = i32le(nonce, i * 4);
+    // HChaCha20 in LE word domain using chachaCore (one derivation per call).
+    chachaCore(SIGMA32, AEAD_K, AEAD_I1, BLK_U32, AEAD_I[0]);
+    AEAD_K[0] = (BLK_U32[0] - SIGMA32[0]) | 0;
+    AEAD_K[1] = (BLK_U32[1] - SIGMA32[1]) | 0;
+    AEAD_K[2] = (BLK_U32[2] - SIGMA32[2]) | 0;
+    AEAD_K[3] = (BLK_U32[3] - SIGMA32[3]) | 0;
+    AEAD_K[4] = (BLK_U32[12] - AEAD_I[0]) | 0;
+    AEAD_K[5] = (BLK_U32[13] - AEAD_I[1]) | 0;
+    AEAD_K[6] = (BLK_U32[14] - AEAD_I[2]) | 0;
+    AEAD_K[7] = (BLK_U32[15] - AEAD_I[3]) | 0;
+    AEAD_N[0] = 0;
+    AEAD_N[1] = i32le(nonce, 16);
+    AEAD_N[2] = i32le(nonce, 20);
+  } else {
+    if (nonce.length !== 12) throw new Error('arx: nonce must be 12 or 16 bytes');
+    AEAD_N[0] = i32le(nonce, 0);
+    AEAD_N[1] = i32le(nonce, 4);
+    AEAD_N[2] = i32le(nonce, 8);
+  }
+}
+
+function xorAeadPayload(src: Uint8Array, dst: Uint8Array): void {
+  const len = src.length;
+  // No int32 bit ops on byte lengths: `len & ~63` and `>>> 2` truncate inputs >= 2 GiB.
+  const fullBytes = len - (len % 64);
+  // `loadAeadKeyNonce` bounds the payload length, so `cnt` stays within 1..0xfffffffe.
+  let cnt = 1;
+  if (fullBytes > 0) {
+    if (isLE && ((src.byteOffset | dst.byteOffset) & 3) === 0) {
+      const d32 = u32(src);
+      const o32 = u32(dst);
+      const fullWords = fullBytes / 4;
+      for (let p = 0; p < fullWords; p += 16, cnt++) {
+        chachaCore(SIGMA32, AEAD_K, AEAD_N, BLK_U32, cnt);
+        for (let j = 0; j < 16; j++) o32[p + j] = d32[p + j] ^ BLK_U32[j];
+      }
+    } else {
+      for (let pos = 0; pos < fullBytes; pos += 64, cnt++) {
+        chachaCore(SIGMA32, AEAD_K, AEAD_N, BLK_U32, cnt);
+        if (!isLE) swap32IfBE(BLK_U32);
+        for (let j = 0; j < 64; j++) dst[pos + j] = src[pos + j] ^ BLK_U8[j];
+      }
+    }
+  }
+  const rem = len - fullBytes;
+  if (rem > 0) {
+    chachaCore(SIGMA32, AEAD_K, AEAD_N, BLK_U32, cnt);
+    if (!isLE) swap32IfBE(BLK_U32);
+    for (let j = 0; j < rem; j++) dst[fullBytes + j] = src[fullBytes + j] ^ BLK_U8[j];
+  }
+}
+
+function absorbPadded(buf: Uint8Array): void {
+  const len = buf.length;
+  let pos = 0;
+  if (len >= 128 && isLE) {
+    const full32 = len - (len % 32);
+    if ((buf.byteOffset & 3) === 0) {
+      _polyBlocks2Way(POLY_ST, new Int32Array(buf.buffer, buf.byteOffset, full32 / 4), full32 / 4);
+      pos = full32;
+    } else {
+      for (; pos < full32;) {
+        const take = Math.min(4096, full32 - pos);
+        CHUNK_U8.set(buf.subarray(pos, pos + take));
+        _polyBlocks2Way(POLY_ST, CHUNK_I32, take >>> 2);
+        pos += take;
+      }
+      CHUNK_I32.fill(0);
+    }
+  }
+  const full16 = len - (len % 16);
+  for (; pos < full16; pos += 16) {
+    _polyStep1(
+      POLY_ST,
+      i32le(buf, pos),
+      i32le(buf, pos + 4),
+      i32le(buf, pos + 8),
+      i32le(buf, pos + 12)
+    );
+  }
+  const rem = len - full16;
+  if (rem > 0) {
+    BLK_U32.fill(0, 0, 4);
+    for (let j = 0; j < rem; j++) BLK_U8[j] = buf[full16 + j];
+    _polyStep1(POLY_ST, i32le(BLK_U8, 0), i32le(BLK_U8, 4), i32le(BLK_U8, 8), i32le(BLK_U8, 12));
+  }
+}
+
+function computeTag(
+  ct: Uint8Array,
+  aad: Uint8Array | undefined,
+  tagOut: Uint8Array,
+  off: number,
+  authKey?: Uint8Array
+): void {
+  const aadLen = aad ? aad.length : 0;
+  const wantR2 = isLE && (ct.length >= 128 || aadLen >= 128);
+  if (authKey) {
+    for (let i = 0; i < 4; i++) POLY_PAD[i] = i32le(authKey, 16 + i * 4) >>> 0;
+    _polyInitKey(
+      POLY_ST,
+      i32le(authKey, 0),
+      i32le(authKey, 4),
+      i32le(authKey, 8),
+      i32le(authKey, 12),
+      wantR2
+    );
+  } else {
+    // RFC 8439 §2.6: derive the 32-byte Poly1305 one-time key from counter 0.
+    chachaCore(SIGMA32, AEAD_K, AEAD_N, BLK_U32, 0);
+    POLY_PAD[0] = BLK_U32[4];
+    POLY_PAD[1] = BLK_U32[5];
+    POLY_PAD[2] = BLK_U32[6];
+    POLY_PAD[3] = BLK_U32[7];
+    _polyInitKey(POLY_ST, BLK_U32[0] | 0, BLK_U32[1] | 0, BLK_U32[2] | 0, BLK_U32[3] | 0, wantR2);
+  }
+  if (aadLen > 0) absorbPadded(aad!);
+  if (ct.length > 0) absorbPadded(ct);
+  // RFC 8439 §2.8: absorb 64-bit LE (len(AAD) || len(ciphertext)) without BigInt/DataView.
+  _polyStep1(
+    POLY_ST,
+    aadLen | 0,
+    Math.floor(aadLen / 0x100000000) | 0,
+    ct.length | 0,
+    Math.floor(ct.length / 0x100000000) | 0
+  );
+  _polyFinalize(POLY_ST, POLY_PAD, tagOut, off);
+}
+
+function wipeAead(clearTag: boolean): void {
+  AEAD_K.fill(0);
+  AEAD_N.fill(0);
+  AEAD_I.fill(0);
+  BLK_U32.fill(0);
+  POLY_ST.fill(0);
+  POLY_PAD.fill(0);
+  if (clearTag) TAG_BUF.fill(0);
+}
+
+// Pin AAD to its current length for one call: a length-tracking view over a growable buffer
+// could otherwise MAC one length of AAD bytes and encode a different len(AAD) block.
+function pinAAD(AAD?: Uint8Array): Uint8Array | undefined {
+  return AAD === undefined ? undefined : abytes(AAD, undefined, 'AAD').subarray(0, AAD.length);
+}
+
+function makeAead(isX: boolean) {
+  return (key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array, ...extra: []): CipherWithOutput => {
+    _checkExtraAAD(extra, true);
+    // This borrows key/nonce/AAD buffers by reference; mutating them after construction changes
+    // future encrypt/decrypt results. Public wrapCipher exports pass an owned nonce copy.
+    return {
+      encrypt(plaintext: Uint8Array, output?: Uint8Array): Uint8Array<ArrayBuffer> {
+        const aad = pinAAD(AAD);
+        const plength = plaintext.length;
+        checkAeadLength(plength);
+        const out = _getPoly1305Output(plength + 16, output, key, nonce, aad);
+        const oPlain = out.subarray(0, plength);
+        try {
+          // Validate key and nonce and derive state (including HChaCha20) before any write.
+          loadAeadKeyNonce(key, nonce, isX);
+          let src = plaintext;
+          if (
+            output &&
+            overlapBytes(plaintext, oPlain) &&
+            plaintext.byteOffset < oPlain.byteOffset
+          ) {
+            oPlain.set(plaintext);
+            src = oPlain;
+          }
+          xorAeadPayload(src, oPlain);
+          computeTag(oPlain, aad, out, plength);
+          return out;
+        } finally {
+          wipeAead(false);
+        }
+      },
+      decrypt(ciphertext: Uint8Array, output?: Uint8Array): Uint8Array<ArrayBuffer> {
+        // The tag check consumes AAD before the first plaintext write.
+        const aad = pinAAD(AAD);
+        const plength = ciphertext.length - 16;
+        checkAeadLength(plength);
+        const out = _getPoly1305Output(plength, output, key, nonce);
+        const data = ciphertext.subarray(0, plength);
+        const passedTag = ciphertext.subarray(plength);
+        try {
+          loadAeadKeyNonce(key, nonce, isX);
+          computeTag(data, aad, TAG_BUF, 0);
+          // RFC 8439 §2.8 / §4: authenticate ciphertext before decrypting it, and compare tags
+          // with constant-time equalBytes() rather than decrypting speculative plaintext first.
+          if (!equalBytes(passedTag, TAG_BUF)) throw new Error('invalid tag');
+          let src = data;
+          if (output && overlapBytes(data, out) && data.byteOffset < out.byteOffset) {
+            out.set(data);
+            src = out;
+          }
+          xorAeadPayload(src, out);
+          return out;
+        } finally {
+          wipeAead(true);
+        }
+      },
+    };
+  };
 }
 
 /**
@@ -335,52 +542,41 @@ export const _poly1305_aead =
   (xorStream: XorStream) =>
   (key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array, ...extra: []): CipherWithOutput => {
     _checkExtraAAD(extra, true);
-    // This borrows key/nonce/AAD buffers by reference; mutating them after construction changes
-    // future encrypt/decrypt results. Public wrapCipher exports pass an owned nonce copy.
-    const tagLength = 16;
-    // Pin AAD to its current length for one call: a length-tracking view over a growable buffer
-    // could otherwise MAC one length of AAD bytes and encode a different len(AAD) block.
-    const fixAAD = () =>
-      AAD === undefined ? undefined : abytes(AAD, undefined, 'AAD').subarray(0, AAD.length);
     return {
       encrypt(plaintext: Uint8Array, output?: Uint8Array): Uint8Array<ArrayBuffer> {
-        const aad = fixAAD();
+        const aad = pinAAD(AAD);
         const plength = plaintext.length;
-        output = _getPoly1305Output(plength + tagLength, output, key, nonce, aad);
-        const oPlain = output.subarray(0, -tagLength);
+        const out = _getPoly1305Output(plength + 16, output, key, nonce, aad);
+        const oPlain = out.subarray(0, plength);
         // Deriving the counter-0 MAC key validates the stream's key and nonce before any write.
-        const h = startTag(xorStream, key, nonce, aad);
+        const authKey = xorStream(key, nonce, ZEROS32);
         try {
           oPlain.set(plaintext);
           xorStream(key, nonce, oPlain, oPlain, 1);
-        } catch (error) {
-          h.destroy();
-          throw error;
+          computeTag(oPlain, aad, out, plength, authKey);
+          return out;
+        } finally {
+          clean(authKey);
+          wipeAead(false);
         }
-        const tag = finishTag(h, oPlain, aad?.length ?? 0);
-        output.set(tag, plength); // append tag
-        clean(tag);
-        return output as Uint8Array<ArrayBuffer>;
       },
       decrypt(ciphertext: Uint8Array, output?: Uint8Array): Uint8Array<ArrayBuffer> {
-        // The tag check consumes AAD before the first plaintext write.
-        const aad = fixAAD();
-        output = _getPoly1305Output(ciphertext.length - tagLength, output, key, nonce);
-        const data = ciphertext.subarray(0, -tagLength);
-        const passedTag = ciphertext.subarray(-tagLength);
-        const h = startTag(xorStream, key, nonce, aad);
-        const tag = finishTag(h, data, aad?.length ?? 0);
-        // RFC 8439 §2.8 / §4: authenticate ciphertext before decrypting it, and compare tags with
-        // the constant-time equalBytes() helper rather than decrypting speculative plaintext first.
-        if (!equalBytes(passedTag, tag)) {
-          clean(tag);
-          throw new Error('invalid tag');
+        const aad = pinAAD(AAD);
+        const plength = ciphertext.length - 16;
+        const out = _getPoly1305Output(plength, output, key, nonce);
+        const data = ciphertext.subarray(0, plength);
+        const passedTag = ciphertext.subarray(plength);
+        const authKey = xorStream(key, nonce, ZEROS32);
+        try {
+          computeTag(data, aad, TAG_BUF, 0, authKey);
+          if (!equalBytes(passedTag, TAG_BUF)) throw new Error('invalid tag');
+          out.set(data);
+          xorStream(key, nonce, out, out, 1);
+          return out;
+        } finally {
+          clean(authKey);
+          wipeAead(true);
         }
-        output.set(data);
-        // Actual decryption
-        xorStream(key, nonce, output, output, 1); // start stream with i=1
-        clean(tag);
-        return output as Uint8Array<ArrayBuffer>;
       },
     };
   };
@@ -409,7 +605,7 @@ export const _poly1305_aead =
  */
 export const chacha20poly1305: ARXCipher & { withAAD: true } = /* @__PURE__ */ wrapCipher(
   { blockSize: 64, nonceLength: 12, tagLength: 16, withAAD: true },
-  /* @__PURE__ */ _poly1305_aead(chacha20)
+  /* @__PURE__ */ makeAead(false)
 );
 /**
  * XChaCha20-Poly1305 extended-nonce chacha.
@@ -435,7 +631,7 @@ export const chacha20poly1305: ARXCipher & { withAAD: true } = /* @__PURE__ */ w
  */
 export const xchacha20poly1305: ARXCipher & { withAAD: true } = /* @__PURE__ */ wrapCipher(
   { blockSize: 64, nonceLength: 24, tagLength: 16, withAAD: true },
-  /* @__PURE__ */ _poly1305_aead(xchacha20)
+  /* @__PURE__ */ makeAead(true)
 );
 
 /**

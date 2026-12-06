@@ -1192,14 +1192,27 @@ export function u64Lengths(
   aadLength: number,
   isLE: boolean
 ): Uint8Array<ArrayBuffer> {
-  // Reject coercible non-number lengths like '10' and true before BigInt(...) accepts them.
+  // Reject coercible non-number lengths like '10' and true before encoding.
   anumber(dataLength);
   anumber(aadLength);
   abool(isLE);
   const num = new Uint8Array(16);
   const view = createView(num);
-  view.setBigUint64(0, BigInt(aadLength), isLE);
-  view.setBigUint64(8, BigInt(dataLength), isLE);
+  const alo = aadLength >>> 0;
+  const ahi = Math.floor(aadLength / 0x100000000);
+  const dlo = dataLength >>> 0;
+  const dhi = Math.floor(dataLength / 0x100000000);
+  if (isLE) {
+    view.setUint32(0, alo, true);
+    view.setUint32(4, ahi, true);
+    view.setUint32(8, dlo, true);
+    view.setUint32(12, dhi, true);
+  } else {
+    view.setUint32(0, ahi, false);
+    view.setUint32(4, alo, false);
+    view.setUint32(8, dhi, false);
+    view.setUint32(12, dlo, false);
+  }
   return num;
 }
 
@@ -1231,9 +1244,12 @@ export function isAligned32(bytes: Uint8Array): boolean {
  * ```
  */
 export function copyBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-  // `Uint8Array.from(...)` would also accept arrays / other typed arrays. Keep this helper strict
-  // because callers use it at byte-validation boundaries before mutating the detached copy.
-  return Uint8Array.from(abytes(bytes));
+  // Validate strictly and copy via `new Uint8Array(len)` + `.set(...)` so callers get a fresh
+  // `ArrayBuffer`-backed Uint8Array (including for Node `Buffer`) without `Uint8Array.from` overhead.
+  abytes(bytes);
+  const res = new Uint8Array(bytes.length);
+  res.set(bytes);
+  return res;
 }
 
 /**
