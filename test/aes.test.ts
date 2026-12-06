@@ -514,10 +514,10 @@ export function test(
         for (const keyLen of [16, 24, 32]) {
           const key = buf(keyLen, 1);
           // Non-12-byte nonces exercise the GHASH-based J0 derivation.
-          for (const nonceLen of [12, 8, 16]) {
+          for (const nonceLen of [12, 8, 16, 600]) {
             const nonce = buf(nonceLen, 2);
             for (const aad of [undefined, buf(13, 4)]) {
-              for (const len of LENS) {
+              for (const len of [...LENS, 512, 513, 600]) {
                 const data = buf(len, 3);
                 const label = `${keyLen}/${nonceLen}/${aad ? 'aad' : 'no-aad'}/${len}`;
                 const exp = gcm(key, nonce, aad).encrypt(data);

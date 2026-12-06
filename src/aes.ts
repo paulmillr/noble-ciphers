@@ -19,9 +19,17 @@
  * and {@link https://csrc.nist.gov/csrc/media/projects/cryptographic-standards-and-guidelines/documents/aes-development/rijndael-ammended.pdf | original proposal}.
  * @module
  */
-import { GHASH, Polyval } from './_polyval.ts';
+import {
+  _ghashScratchDigest,
+  _ghashScratchInit,
+  _ghashScratchReset,
+  _ghashScratchState,
+  _ghashScratchUpdate,
+  _ghashScratchWipe,
+  _ghashScratchWord,
+} from './_polyval.ts';
 // prettier-ignore
-import { abool, abytes, aexists, anumber, aoutput32, byteSwap, _checkExtraAAD, checkOpts, clean, complexOverlapBytes, concatBytes, copyBytes, createView, equalBytes, getOutput, isAligned32, isLE, overlapBytes, swap32IfBE, swap8IfBE, u32, u64Lengths, u8, wrapCipher, wrapMacConstructor, type Cipher, type CipherWithOutput, type CMac, type IHash2, type PRG, type Uint8ArrayBuffer } from './utils.ts';
+import { abool, abytes, aexists, anumber, aoutput32, byteSwap, _checkExtraAAD, checkOpts, clean, complexOverlapBytes, concatBytes, copyBytes, equalBytes, getOutput, isAligned32, isLE, overlapBytes, swap32IfBE, swap8IfBE, u32, u8, wrapCipher, wrapMacConstructor, type Cipher, type CipherWithOutput, type CMac, type IHash2, type PRG, type Uint8ArrayBuffer } from './utils.ts';
 
 const BLOCK_SIZE = 16;
 // AES operates on 16-byte blocks, i.e. 4 32-bit words.
@@ -384,14 +392,99 @@ function ctrCounter(
   return dst as Uint8Array<ArrayBuffer>;
 }
 
-// AES CTR with overflowing 32 bit counter
-// It's possible to do 32le significantly simpler (and probably faster) by using u32.
-// But, we need both, and perf bottleneck is in ghash anyway.
+// Module-level scratch for partial-block CTR tails and AEAD tag checks; always wiped in `finally`.
+const CTR_TAIL = /* @__PURE__ */ new Uint8Array(BLOCK_SIZE);
+const AEAD_TAG = /* @__PURE__ */ new Uint8Array(BLOCK_SIZE);
+
+const le32 = (b: Uint8Array, i: number): number =>
+  b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24);
+const putLE32 = (o: Uint8Array, i: number, v: number): void => {
+  o[i] = v;
+  o[i + 1] = v >>> 8;
+  o[i + 2] = v >>> 16;
+  o[i + 3] = v >>> 24;
+};
+
+// Scalar-counter 32-bit AES-CTR core: keeps the 96-bit nonce prefix in registers, supports
+// aligned, unaligned, and big-endian inputs/outputs without copying, and returns the updated
+// 32-bit counter value after full blocks.
+function ctr32Scalar(
+  xk: Uint32Array,
+  isCtrLE: boolean,
+  c0: number,
+  c1: number,
+  c2: number,
+  c3: number,
+  src: Uint8Array,
+  dst: Uint8Array
+): number {
+  const len = src.length;
+  // No int32 bit ops on byte lengths: `len & ~15` and `>>> 2` truncate inputs >= 2 GiB.
+  const full = len - (len % BLOCK_SIZE);
+  let ctrNum = (isCtrLE ? c0 : byteSwap(c3)) >>> 0;
+  if (full > 0) {
+    if (isLE && ((src.byteOffset | dst.byteOffset) & 3) === 0) {
+      const s32 = new Uint32Array(src.buffer, src.byteOffset, full / 4);
+      const d32 = new Uint32Array(dst.buffer, dst.byteOffset, full / 4);
+      const n = full / 4;
+      for (let i = 0; i < n; i += 4) {
+        if (isCtrLE) c0 = ctrNum;
+        else c3 = byteSwap(ctrNum);
+        const { s0, s1, s2, s3 } = encrypt(xk, c0, c1, c2, c3);
+        d32[i + 0] = s32[i + 0] ^ s0;
+        d32[i + 1] = s32[i + 1] ^ s1;
+        d32[i + 2] = s32[i + 2] ^ s2;
+        d32[i + 3] = s32[i + 3] ^ s3;
+        ctrNum = (ctrNum + 1) >>> 0;
+      }
+    } else {
+      for (let p = 0; p < full; p += BLOCK_SIZE) {
+        if (isCtrLE) c0 = ctrNum;
+        else c3 = byteSwap(ctrNum);
+        const { s0, s1, s2, s3 } = encrypt(xk, c0, c1, c2, c3);
+        dst[p + 0] = src[p + 0] ^ s0;
+        dst[p + 1] = src[p + 1] ^ (s0 >>> 8);
+        dst[p + 2] = src[p + 2] ^ (s0 >>> 16);
+        dst[p + 3] = src[p + 3] ^ (s0 >>> 24);
+        dst[p + 4] = src[p + 4] ^ s1;
+        dst[p + 5] = src[p + 5] ^ (s1 >>> 8);
+        dst[p + 6] = src[p + 6] ^ (s1 >>> 16);
+        dst[p + 7] = src[p + 7] ^ (s1 >>> 24);
+        dst[p + 8] = src[p + 8] ^ s2;
+        dst[p + 9] = src[p + 9] ^ (s2 >>> 8);
+        dst[p + 10] = src[p + 10] ^ (s2 >>> 16);
+        dst[p + 11] = src[p + 11] ^ (s2 >>> 24);
+        dst[p + 12] = src[p + 12] ^ s3;
+        dst[p + 13] = src[p + 13] ^ (s3 >>> 8);
+        dst[p + 14] = src[p + 14] ^ (s3 >>> 16);
+        dst[p + 15] = src[p + 15] ^ (s3 >>> 24);
+        ctrNum = (ctrNum + 1) >>> 0;
+      }
+    }
+  }
+  if (full < len) {
+    if (isCtrLE) c0 = ctrNum;
+    else c3 = byteSwap(ctrNum);
+    const { s0, s1, s2, s3 } = encrypt(xk, c0, c1, c2, c3);
+    try {
+      putLE32(CTR_TAIL, 0, s0);
+      putLE32(CTR_TAIL, 4, s1);
+      putLE32(CTR_TAIL, 8, s2);
+      putLE32(CTR_TAIL, 12, s3);
+      for (let i = full, pos = 0; i < len; i++, pos++) dst[i] = src[i] ^ CTR_TAIL[pos];
+    } finally {
+      CTR_TAIL.fill(0);
+    }
+  }
+  return ctrNum;
+}
+
+// AES CTR with overflowing 32 bit counter.
 // Unsafe 32-bit CTR helper: mutates `nonce` in place, expects aligned `src`/`dst`,
-// and uses `isLE` to choose which 32-bit counter word is incremented.
+// and uses `isCtrLE` to choose which 32-bit counter word is incremented.
 function ctr32(
   xk: Uint32Array,
-  isLE: boolean,
+  isCtrLE: boolean,
   nonce: Uint8Array,
   src: Uint8Array,
   dst?: Uint8Array
@@ -400,50 +493,20 @@ function ctr32(
   abytes(src);
   dst = getOutput(src.length, dst);
   complexOverlapBytes(src, dst);
-  const ctr = nonce; // write new value to nonce, so it can be re-used
-  const c32 = u32(ctr);
-  const view = createView(ctr);
-  const src32 = u32(src);
-  const dst32 = u32(dst);
-  // NIST SP 800-38D GCTR increments the rightmost 32 bits of J0, while
-  // RFC 8452 AES-GCM-SIV increments the first 32 bits as a little-endian u32.
-  const ctrPos = isLE ? 0 : 12;
-  const srcLen = src.length;
-  let ctrNum = view.getUint32(ctrPos, isLE); // read current counter value
-  // process blocks
-  for (let i = 0; i + 4 <= src32.length; i += 4) {
-    const { s0, s1, s2, s3 } = encrypt(
-      xk,
-      swap8IfBE(c32[0]),
-      swap8IfBE(c32[1]),
-      swap8IfBE(c32[2]),
-      swap8IfBE(c32[3])
-    );
-    dst32[i + 0] = src32[i + 0] ^ swap8IfBE(s0);
-    dst32[i + 1] = src32[i + 1] ^ swap8IfBE(s1);
-    dst32[i + 2] = src32[i + 2] ^ swap8IfBE(s2);
-    dst32[i + 3] = src32[i + 3] ^ swap8IfBE(s3);
-    ctrNum = (ctrNum + 1) >>> 0; // u32 wrap
-    view.setUint32(ctrPos, ctrNum, isLE);
-  }
-  // leftovers (less than a block)
-  const start = BLOCK_SIZE * Math.floor(src32.length / BLOCK_SIZE32);
-  if (start < srcLen) {
-    const { s0, s1, s2, s3 } = encrypt(
-      xk,
-      swap8IfBE(c32[0]),
-      swap8IfBE(c32[1]),
-      swap8IfBE(c32[2]),
-      swap8IfBE(c32[3])
-    );
-    const b32 = new Uint32Array([s0, s1, s2, s3]);
-    swap32IfBE(b32);
-    const buf = u8(b32);
-    for (let i = start, pos = 0; i < srcLen; i++, pos++) dst[i] = src[i] ^ buf[pos];
-    clean(b32);
-  }
+  const nextCtr = ctr32Scalar(
+    xk,
+    isCtrLE,
+    le32(nonce, 0),
+    le32(nonce, 4),
+    le32(nonce, 8),
+    le32(nonce, 12),
+    src,
+    dst
+  );
   // Same unsafe contract as ctrCounter(): only full blocks advance the stored
   // mutable counter state; partial-block continuation is caller-managed.
+  if (isCtrLE) putLE32(nonce, 0, nextCtr);
+  else putLE32(nonce, 12, byteSwap(nextCtr));
   return dst as Uint8Array<ArrayBuffer>;
 }
 
@@ -877,29 +940,19 @@ export const cfb: ((key: Uint8Array, iv: Uint8Array) => CipherWithOutput) & {
   }
 );
 
-// TODO: merge with chacha, however gcm has bitLen while chacha has byteLen
-// `data` is the payload covered by the polynomial MAC: ciphertext for GCM,
-// plaintext for GCM-SIV. Keep AAD/data/length as separate updates because
-// GHASH/POLYVAL pad each call to block boundaries, so the chunks must match the
-// spec-defined segments instead of arbitrary concatenation boundaries.
-function computeTag(
-  Cls: typeof GHASH,
-  isLE: boolean,
-  key: Uint8Array,
-  data: Uint8Array,
-  AAD?: Uint8Array
-): Uint8Array<ArrayBuffer> {
-  const aadLength = AAD ? AAD.length : 0;
-  const h = new Cls(key, data.length + aadLength);
-  if (AAD) h.update(AAD);
-  // u64Lengths() takes (dataBits, aadBits) but still serializes the final
-  // block as len(AAD) || len(data), matching both GCM and GCM-SIV.
-  const num = u64Lengths(8 * data.length, 8 * aadLength, isLE);
-  h.update(data);
-  h.update(num);
-  const res = h.digest();
-  clean(num);
-  return res;
+// Feeds the GCM / GCM-SIV 128-bit bit-length block into the active GHASH scratch state
+// without allocating a temporary buffer or BigInt.
+function feedAeadLengths(wipeLen: number, aadLen: number, dataLen: number, rev: boolean): void {
+  const aBits = aadLen * 8;
+  const dBits = dataLen * 8;
+  const ahi = Math.floor(aBits / 0x100000000) | 0;
+  const alo = aBits | 0;
+  const dhi = Math.floor(dBits / 0x100000000) | 0;
+  const dlo = dBits | 0;
+  // GCM serializes [len(AAD)]_64be || [len(C)]_64be;
+  // POLYVAL reverses [len(AAD)]_64le || [len(P)]_64le -> [len(P)]_64be || [len(AAD)]_64be.
+  if (rev) _ghashScratchWord(wipeLen, dhi, dlo, ahi, alo);
+  else _ghashScratchWord(wipeLen, ahi, alo, dhi, dlo);
 }
 
 /**
@@ -940,70 +993,105 @@ export const gcm: ((key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array) => Cip
     // 12-byte nonces take the fast path; other allowed lengths use GHASH to derive J0.
     if (nonce.length < 8) throw new Error('aes/gcm: invalid nonce length');
     const tagLength = 16;
-    function _computeTag(
-      authKey: Uint8Array,
-      tagMask: Uint8Array,
-      data: Uint8Array
-    ): Uint8Array<ArrayBuffer> {
-      const tag = computeTag(GHASH, false, authKey, data, AAD);
-      for (let i = 0; i < tagMask.length; i++) tag[i] ^= tagMask[i];
-      return tag;
-    }
-    function deriveKeys() {
-      const xk = expandKeyLE(key);
-      const authKey = EMPTY_BLOCK.slice();
-      const counter = EMPTY_BLOCK.slice();
-      ctr32(xk, false, counter, counter, authKey);
-      // NIST 800-38d, page 15: different behavior for 96-bit and non-96-bit nonces
-      if (nonce.length === 12) {
-        counter.set(nonce);
+    const is96 = nonce.length === 12;
+
+    function initGcm(xk: Uint32Array, dataLen: number) {
+      const aadLen = AAD ? AAD.length : 0;
+      const h = encrypt(xk, 0, 0, 0, 0);
+      const macLen = is96 ? dataLen + aadLen : dataLen + aadLen + nonce.length;
+      const wipeLen = _ghashScratchInit(
+        byteSwap(h.s0),
+        byteSwap(h.s1),
+        byteSwap(h.s2),
+        byteSwap(h.s3),
+        macLen
+      );
+      let j0: number;
+      let j1: number;
+      let j2: number;
+      let j3: number;
+      // NIST SP 800-38D §7.1: 96-bit nonces append 0x00000001; others derive J0 via GHASH.
+      if (is96) {
+        j0 = le32(nonce, 0);
+        j1 = le32(nonce, 4);
+        j2 = le32(nonce, 8);
+        j3 = 0x01000000; // BE 0x00000001 in LE word layout
       } else {
-        const nonceLen = EMPTY_BLOCK.slice();
-        const view = createView(nonceLen);
-        view.setBigUint64(8, BigInt(nonce.length * 8), false);
-        // GHASH.update() pads each call to 16 bytes, so
-        // update(nonce).update(nonceLen) realizes
-        // IV || 0^s || 0^64 || [len(IV)]_64 for non-96-bit nonces.
-        // ghash(nonce || u64be(0) || u64be(nonceLen*8))
-        const g = new GHASH(authKey).update(nonce).update(nonceLen);
-        g.digestInto(counter); // digestInto doesn't trigger '.destroy'
-        g.destroy();
+        _ghashScratchUpdate(wipeLen, nonce, false);
+        const nb = nonce.length * 8;
+        _ghashScratchWord(wipeLen, 0, 0, Math.floor(nb / 0x100000000) | 0, nb | 0);
+        const st = _ghashScratchState();
+        j0 = byteSwap(st[0]);
+        j1 = byteSwap(st[1]);
+        j2 = byteSwap(st[2]);
+        j3 = byteSwap(st[3]);
+        _ghashScratchReset();
       }
-      // GCTR_K(J0, 0^128) = E_K(J0); reusing ctr32() here extracts that tag
-      // mask and leaves `counter` advanced to inc32(J0) for payload GCTR.
-      const tagMask = ctr32(xk, false, counter, EMPTY_BLOCK);
-      return { xk, authKey, counter, tagMask };
+      const tm = encrypt(xk, j0, j1, j2, j3);
+      const c3 = byteSwap((byteSwap(j3) + 1) >>> 0);
+      return { wipeLen, aadLen, j0, j1, j2, c3, tm };
     }
+
     return {
       encrypt(plaintext: Uint8Array): Uint8Array<ArrayBuffer> {
-        const { xk, authKey, counter, tagMask } = deriveKeys();
-        const out = new Uint8Array(plaintext.length + tagLength);
-        const toClean: (Uint8Array | Uint32Array)[] = [xk, authKey, counter, tagMask];
-        if (!isAligned32(plaintext)) toClean.push((plaintext = copyBytes(plaintext)));
-        ctr32(xk, false, counter, plaintext, out.subarray(0, plaintext.length));
-        const tag = _computeTag(authKey, tagMask, out.subarray(0, out.length - tagLength));
-        toClean.push(tag);
-        out.set(tag, plaintext.length);
-        clean(...toClean);
-        return out;
+        const xk = expandKeyLE(key);
+        const len = plaintext.length;
+        const out = new Uint8Array(len + tagLength);
+        let wipeLen = 0;
+        try {
+          const g = initGcm(xk, len);
+          wipeLen = g.wipeLen;
+          const ct = out.subarray(0, len);
+          ctr32Scalar(xk, false, g.j0, g.j1, g.j2, g.c3, plaintext, ct);
+          if (AAD && g.aadLen) _ghashScratchUpdate(wipeLen, AAD, false);
+          if (len) _ghashScratchUpdate(wipeLen, ct, false);
+          feedAeadLengths(wipeLen, g.aadLen, len, false);
+          _ghashScratchDigest(
+            out,
+            len,
+            byteSwap(g.tm.s0),
+            byteSwap(g.tm.s1),
+            byteSwap(g.tm.s2),
+            byteSwap(g.tm.s3),
+            false
+          );
+          return out;
+        } finally {
+          clean(xk);
+          if (wipeLen) _ghashScratchWipe(wipeLen);
+        }
       },
       decrypt(ciphertext: Uint8Array): Uint8Array<ArrayBuffer> {
-        const { xk, authKey, counter, tagMask } = deriveKeys();
-        const toClean: (Uint8Array | Uint32Array)[] = [xk, authKey, tagMask, counter];
-        if (!isAligned32(ciphertext)) toClean.push((ciphertext = copyBytes(ciphertext)));
+        const xk = expandKeyLE(key);
         const data = ciphertext.subarray(0, -tagLength);
         const passedTag = ciphertext.subarray(-tagLength);
-        const tag = _computeTag(authKey, tagMask, data);
-        toClean.push(tag);
-        // NIST SP 800-38D §7.2 permits equivalent step orderings; verify the
-        // tag before CTR so unauthenticated plaintext is never materialized.
-        if (!equalBytes(tag, passedTag)) {
-          clean(...toClean);
-          throw new Error('aes-gcm: invalid tag');
+        const len = data.length;
+        let wipeLen = 0;
+        try {
+          const g = initGcm(xk, len);
+          wipeLen = g.wipeLen;
+          if (AAD && g.aadLen) _ghashScratchUpdate(wipeLen, AAD, false);
+          if (len) _ghashScratchUpdate(wipeLen, data, false);
+          feedAeadLengths(wipeLen, g.aadLen, len, false);
+          _ghashScratchDigest(
+            AEAD_TAG,
+            0,
+            byteSwap(g.tm.s0),
+            byteSwap(g.tm.s1),
+            byteSwap(g.tm.s2),
+            byteSwap(g.tm.s3),
+            false
+          );
+          // NIST SP 800-38D §7.2 permits equivalent step orderings; verify the
+          // tag before CTR so unauthenticated plaintext is never materialized.
+          if (!equalBytes(AEAD_TAG, passedTag)) throw new Error('aes-gcm: invalid tag');
+          const out = new Uint8Array(len);
+          ctr32Scalar(xk, false, g.j0, g.j1, g.j2, g.c3, data, out);
+          return out;
+        } finally {
+          clean(xk, AEAD_TAG);
+          if (wipeLen) _ghashScratchWipe(wipeLen);
         }
-        const out = ctr32(xk, false, counter, data);
-        clean(...toClean);
-        return out;
       },
     };
   }
@@ -1068,104 +1156,119 @@ export const gcmsiv: ((key: Uint8Array, nonce: Uint8Array, AAD?: Uint8Array) => 
     validateKeyLength(key);
     NONCE_LIMIT(nonce.length);
     if (AAD !== undefined) AAD_LIMIT(AAD.length);
+    const n0 = le32(nonce, 0);
+    const n1 = le32(nonce, 4);
+    const n2 = le32(nonce, 8);
     function deriveKeys() {
       const xk = expandKeyLE(key);
-      const encKey = new Uint8Array(key.length);
-      const authKey = new Uint8Array(16);
-      const toClean: (Uint8Array | Uint32Array)[] = [xk, encKey];
-      let _nonce = nonce;
-      // Copy on BE or misaligned nonce so u32()/swap32IfBE() normalization
-      // never mutates caller nonce bytes before RFC 8452 key derivation.
-      if (!isLE || !isAligned32(_nonce)) toClean.push((_nonce = copyBytes(_nonce)));
-      const n32 = u32(_nonce);
-      swap32IfBE(n32);
-      // prettier-ignore
-      let s0 = 0, s1 = n32[0], s2 = n32[1], s3 = n32[2];
-      let counter = 0;
-      for (const derivedKey of [authKey, encKey].map(u32)) {
-        const d32 = u32(derivedKey);
-        for (let i = 0; i < d32.length; i += 2) {
-          // aes(u32le(0) || nonce)[:8] || aes(u32le(1) || nonce)[:8] ...
-          const { s0: o0, s1: o1 } = encrypt(xk, s0, s1, s2, s3);
-          d32[i + 0] = o0;
-          d32[i + 1] = o1;
-          s0 = ++counter; // increment counter inside state
+      const encKeyBytes = new Uint8Array(key.length);
+      try {
+        // RFC 8452 §4: aes(u32le(0) || nonce)[:8] || aes(u32le(1) || nonce)[:8] ...
+        const b0 = encrypt(xk, 0, n0, n1, n2);
+        const b1 = encrypt(xk, 1, n0, n1, n2);
+        const a0 = b0.s0;
+        const a1 = b0.s1;
+        const a2 = b1.s0;
+        const a3 = b1.s1;
+        // Convert LE authKey words (a0..a3) to GHASH key: mulX_GHASH(ByteReverse(H)).
+        // ByteReverse([a0,a1,a2,a3]_le) in BE words is simply [a3,a2,a1,a0].
+        const m = -(a0 & 1);
+        const h3 = (a0 >>> 1) | (a1 << 31);
+        const h2 = (a1 >>> 1) | (a2 << 31);
+        const h1 = (a2 >>> 1) | (a3 << 31);
+        const h0 = (a3 >>> 1) ^ (0xe1000000 & m);
+        for (let i = 0, ctr = 2; i < encKeyBytes.length; i += 8, ctr++) {
+          const b = encrypt(xk, ctr, n0, n1, n2);
+          putLE32(encKeyBytes, i, b.s0);
+          putLE32(encKeyBytes, i + 4, b.s1);
         }
-        swap32IfBE(d32);
+        return { h0, h1, h2, h3, encKey: expandKeyLE(encKeyBytes) };
+      } finally {
+        clean(xk, encKeyBytes);
       }
-      const res = { authKey, encKey: expandKeyLE(encKey) };
-      // Cleanup
-      clean(...toClean);
-      return res;
     }
-    function _computeTag(
+    function computeSivTag(
       encKey: Uint32Array,
-      authKey: Uint8Array,
+      h0: number,
+      h1: number,
+      h2: number,
+      h3: number,
       data: Uint8Array
-    ): Uint8Array<ArrayBuffer> {
-      const tag = computeTag(Polyval, true, authKey, data, AAD);
-      // Compute the expected tag by XORing S_s and the nonce, clearing the
-      // most significant bit of the last byte and encrypting with the
-      // message-encryption key.
-      for (let i = 0; i < 12; i++) tag[i] ^= nonce[i];
-      tag[15] &= 0x7f; // Clear the highest bit
-      // encrypt tag as block
-      const t32 = u32(tag);
-      swap32IfBE(t32);
-      // prettier-ignore
-      let s0 = t32[0], s1 = t32[1], s2 = t32[2], s3 = t32[3];
-      ({ s0, s1, s2, s3 } = encrypt(encKey, s0, s1, s2, s3));
-      ((t32[0] = s0), (t32[1] = s1), (t32[2] = s2), (t32[3] = s3));
-      swap32IfBE(t32);
-      return tag;
-    }
-    // actual decrypt/encrypt of message.
-    function processSiv(
-      encKey: Uint32Array,
-      tag: Uint8Array,
-      input: Uint8Array
-    ): Uint8Array<ArrayBuffer> {
-      let block = copyBytes(tag);
-      // RFC 8452 §4 / §5 use the tag with the highest bit of the last byte
-      // forced to one as the initial AES-CTR counter block.
-      block[15] |= 0x80; // Force highest bit
-      const res = ctr32(encKey, true, block, input);
-      // Cleanup
-      clean(block);
-      return res;
+    ) {
+      const aadLen = AAD ? AAD.length : 0;
+      const wipeLen = _ghashScratchInit(h0, h1, h2, h3, data.length + aadLen);
+      try {
+        if (AAD && aadLen) _ghashScratchUpdate(wipeLen, AAD, true);
+        if (data.length) _ghashScratchUpdate(wipeLen, data, true);
+        feedAeadLengths(wipeLen, aadLen, data.length, true);
+        // ByteReverse(ST_be) in LE words is [ST[3], ST[2], ST[1], ST[0]].
+        // XOR with 12-byte nonce, clear MSB of byte 15, and encrypt with encKey.
+        const st = _ghashScratchState();
+        return encrypt(encKey, st[3] ^ n0, st[2] ^ n1, st[1] ^ n2, st[0] & 0x7fffffff);
+      } finally {
+        _ghashScratchWipe(wipeLen);
+      }
     }
     return {
       encrypt(plaintext: Uint8Array): Uint8Array<ArrayBuffer> {
         PLAIN_LIMIT(plaintext.length);
-        const { encKey, authKey } = deriveKeys();
-        const tag = _computeTag(encKey, authKey, plaintext);
-        const toClean: (Uint8Array | Uint32Array)[] = [encKey, authKey, tag];
-        if (!isAligned32(plaintext)) toClean.push((plaintext = copyBytes(plaintext)));
-        const out = new Uint8Array(plaintext.length + tagLength);
-        out.set(tag, plaintext.length);
-        out.set(processSiv(encKey, tag, plaintext));
-        // Cleanup
-        clean(...toClean);
-        return out;
+        const { h0, h1, h2, h3, encKey } = deriveKeys();
+        const len = plaintext.length;
+        const out = new Uint8Array(len + tagLength);
+        try {
+          const tag = computeSivTag(encKey, h0, h1, h2, h3, plaintext);
+          putLE32(out, len, tag.s0);
+          putLE32(out, len + 4, tag.s1);
+          putLE32(out, len + 8, tag.s2);
+          putLE32(out, len + 12, tag.s3);
+          // RFC 8452 §4: initial counter block is tag with bit 7 of byte 15 forced to 1.
+          ctr32Scalar(
+            encKey,
+            true,
+            tag.s0,
+            tag.s1,
+            tag.s2,
+            tag.s3 | 0x80000000,
+            plaintext,
+            out.subarray(0, len)
+          );
+          return out;
+        } finally {
+          clean(encKey);
+        }
       },
       decrypt(ciphertext: Uint8Array): Uint8Array<ArrayBuffer> {
         CIPHER_LIMIT(ciphertext.length);
+        const data = ciphertext.subarray(0, -tagLength);
         const tag = ciphertext.subarray(-tagLength);
-        const { encKey, authKey } = deriveKeys();
-        const toClean: (Uint8Array | Uint32Array)[] = [encKey, authKey];
-        if (!isAligned32(ciphertext)) toClean.push((ciphertext = copyBytes(ciphertext)));
-        const plaintext = processSiv(encKey, tag, ciphertext.subarray(0, -tagLength));
-        const expectedTag = _computeTag(encKey, authKey, plaintext);
-        toClean.push(expectedTag);
-        // RFC 8452 §5: plaintext is unauthenticated here and MUST NOT be
-        // returned until the expected-tag check completes successfully.
-        if (!equalBytes(tag, expectedTag)) {
-          clean(plaintext, ...toClean);
-          throw new Error('invalid polyval tag');
+        const { h0, h1, h2, h3, encKey } = deriveKeys();
+        const plaintext = new Uint8Array(data.length);
+        try {
+          ctr32Scalar(
+            encKey,
+            true,
+            le32(tag, 0),
+            le32(tag, 4),
+            le32(tag, 8),
+            le32(tag, 12) | 0x80000000,
+            data,
+            plaintext
+          );
+          const expected = computeSivTag(encKey, h0, h1, h2, h3, plaintext);
+          putLE32(AEAD_TAG, 0, expected.s0);
+          putLE32(AEAD_TAG, 4, expected.s1);
+          putLE32(AEAD_TAG, 8, expected.s2);
+          putLE32(AEAD_TAG, 12, expected.s3);
+          // RFC 8452 §5: plaintext is unauthenticated here and MUST NOT be
+          // returned until the expected-tag check completes successfully.
+          if (!equalBytes(tag, AEAD_TAG)) {
+            clean(plaintext);
+            throw new Error('invalid polyval tag');
+          }
+          return plaintext;
+        } finally {
+          clean(encKey, AEAD_TAG);
         }
-        // Cleanup
-        clean(...toClean);
-        return plaintext;
       },
     };
   }
