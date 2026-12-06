@@ -95,8 +95,12 @@ type BlockMode = 'AES-CBC' | 'AES-CTR' | 'AES-GCM';
 function getCryptParams(algo: BlockMode, nonce: Uint8Array, AAD?: Uint8Array) {
   // WebCrypto allows 1..128 counter bits; use the full block to match sync ctr() / Node CTR wrap.
   if (algo === 'AES-CTR') return { name: algo, counter: nonce, length: 128 };
-  // For GCM, rely on the backend default tag length (128 bits) instead of setting it explicitly.
-  return AAD ? { name: algo, iv: nonce, additionalData: AAD } : { name: algo, iv: nonce };
+  if (algo === 'AES-CBC') return { name: algo, iv: nonce };
+  // GCM: set every dictionary member as an own property. Some backends (e.g. Node v24.15) copy
+  // params into a plain object, so the null-prototype snapshot alone does not stop a polluted
+  // Object.prototype.tagLength / additionalData from leaking in. 128-bit tags are the spec
+  // default; empty AAD is identical to absent AAD in GCM.
+  return { name: algo, iv: nonce, additionalData: AAD || new Uint8Array(0), tagLength: 128 };
 }
 
 function generate(
