@@ -11,3 +11,10 @@ bit-slicing, RFC 8439 §2.5.1 clamping, modular convolution modulo `2^132 - 20 =
 and two-stage carry reduction from spec constants. It also independently verifies worst-case
 float64 (`< 2^53`) and int32 (`< 2^31`) bounds and bit-repacking roundtrips; run it with
 `--check` to ensure the generator and `src/_poly1305.ts` stay in sync, or `--write` to regenerate.
+
+`unrolled-aes.js` generates the universal flat-loop AES-CTR (`ctrChunkR12Univ`, 256-block
+Round-1/2 counter-cached BE/LE) and AES-CBC (`cbcEncLoop`, `cbcDecLoop`) kernels in `src/aes.ts`
+directly from FIPS 197 ShiftRows / InvShiftRows permutations. It independently cross-checks every
+generated kernel and the equivalent-inverse key-schedule identity against a textbook byte-level
+FIPS 197 AES reference across AES-128, AES-192, and AES-256; run it with `--check` to ensure the
+generator and `src/aes.ts` stay in sync, or `--write` to regenerate.

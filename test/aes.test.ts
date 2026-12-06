@@ -247,15 +247,16 @@ export function test(
           },
         };
         const zero = new Native(plaintext.length);
+        const isNoble = variant === 'noble';
         eql(got, {
           invalid: { ecbEncrypt: [], ecbDecrypt: [], cbcDecrypt: [], cbcEncrypt: [] },
           detached: { ecbEncrypt: [], ecbDecrypt: [], cbcEncrypt: [], cbcDecrypt: [] },
           resized: { ecbEncrypt: [], ecbDecrypt: [], cbcEncrypt: [], cbcDecrypt: [] },
           wiped: {
             ecbEncrypt: [zero],
-            cbcEncrypt: [zero],
+            cbcEncrypt: isNoble ? [] : [zero],
             ecbPadded: [new Native(padded.length), new Native(16)],
-            cbcPadded: [new Native(padded.length), new Native(16)],
+            cbcPadded: isNoble ? [] : [new Native(padded.length), new Native(16)],
           },
         });
       } finally {
@@ -293,6 +294,67 @@ export function test(
         const c = ctr(key, nonce);
         eql(c.encrypt(msg), nodeVal);
         eql(c.decrypt(nodeVal), msg);
+      }
+    });
+    ctrNodeTest('CTR/CBC/GCM/GCM-SIV multi-chunk 256-block & unaligned cross-check', () => {
+      // Exercises 256-block (4 KB) Round-1/2 CTR caching boundaries, 32-bit BE counter wrap,
+      // LE counter boundary in GCM-SIV, unaligned > 4 KB IO_CHUNK streaming, and in-place overlap.
+      const sizes = [15, 16, 31, 32, 48, 65, 4096, 4369, 8500];
+      const ivWrap = hex.decode('00112233445566778899aabbfffffefe');
+      const nonce12 = ivWrap.subarray(0, 12);
+      for (const [keyLen, ctrAlg, cbcAlg] of [
+        [16, 'aes-128-ctr', 'aes-128-cbc'],
+        [24, 'aes-192-ctr', 'aes-192-cbc'],
+        [32, 'aes-256-ctr', 'aes-256-cbc'],
+      ] as const) {
+        const key = Uint8Array.from({ length: keyLen }, (_, i) => (i * 19 + 7) & 0xff);
+        for (const sz of sizes) {
+          const backing = Uint8Array.from({ length: sz + 3 }, (_, i) => (i * 37 + 13) & 0xff);
+          const aligned = backing.subarray(0, sz);
+          const unaligned = backing.subarray(1, sz + 1);
+          // CTR vs node:crypto (with 32-bit & 256-block wrap!)
+          const nodeCtr = Uint8Array.from(createCipheriv(ctrAlg, key, ivWrap).update(aligned));
+          eql(ctr(key, ivWrap).encrypt(aligned), nodeCtr);
+          eql(ctr(key, ivWrap).decrypt(nodeCtr), aligned);
+          const nodeCtrU = Uint8Array.from(createCipheriv(ctrAlg, key, ivWrap).update(unaligned));
+          eql(ctr(key, ivWrap).encrypt(unaligned), nodeCtrU);
+          eql(ctr(key, ivWrap).decrypt(nodeCtrU), unaligned);
+          // CTR in-place
+          const inPlace = aligned.slice();
+          eql(ctr(key, ivWrap).encrypt(inPlace, inPlace), nodeCtr);
+          eql(ctr(key, ivWrap).decrypt(inPlace, inPlace), aligned);
+          // CBC PKCS#7 vs node:crypto (aligned & unaligned)
+          const cEnc = createCipheriv(cbcAlg, key, ivWrap);
+          const nodeCbc = concatBytes(
+            Uint8Array.from(cEnc.update(aligned)),
+            Uint8Array.from(cEnc.final())
+          );
+          eql(cbc(key, ivWrap).encrypt(aligned), nodeCbc);
+          eql(cbc(key, ivWrap).decrypt(nodeCbc), aligned);
+          const cEncU = createCipheriv(cbcAlg, key, ivWrap);
+          const nodeCbcU = concatBytes(
+            Uint8Array.from(cEncU.update(unaligned)),
+            Uint8Array.from(cEncU.final())
+          );
+          eql(cbc(key, ivWrap).encrypt(unaligned), nodeCbcU);
+          eql(cbc(key, ivWrap).decrypt(nodeCbcU), unaligned);
+          if (sz % 16 === 0) {
+            const cbcNoPadCt = cbc(key, ivWrap, { disablePadding: true }).encrypt(aligned);
+            const cbcInPlace = cbcNoPadCt.slice();
+            eql(
+              cbc(key, ivWrap, { disablePadding: true }).decrypt(cbcInPlace, cbcInPlace),
+              aligned
+            );
+          }
+        }
+        // GCM & GCM-SIV > 4 KB (crosses 256-block BE & LE counter chunk boundaries)
+        const bigBacking = Uint8Array.from({ length: 4620 }, (_, i) => (i * 41 + 5) & 0xff);
+        const bigUnaligned = bigBacking.subarray(3, 4614); // 4611 bytes (unaligned + partial tail)
+        const aad = bigBacking.subarray(1, 34);
+        const gcmCt = gcm(key, nonce12, aad).encrypt(bigUnaligned);
+        eql(gcm(key, nonce12, aad).decrypt(gcmCt), bigUnaligned);
+        const sivCt = gcmsiv(key, nonce12, aad).encrypt(bigUnaligned);
+        eql(gcmsiv(key, nonce12, aad).decrypt(sivCt), bigUnaligned);
       }
     });
     it('CTR 128-bit counter wraparound (fixed vectors)', () => {
