@@ -36,6 +36,17 @@ import { concatBytes, managedNonce } from '../src/utils.ts';
 
 const isDeno = 'deno' in process.versions;
 const NODE_CIPHERS = isDeno ? new Set<string>() : new Set(getCiphers());
+// getCiphers() can list modes the runtime can't instantiate (Bun 1.4: aes-192-cfb), so probe.
+function nodeCipherWorks(name: string, keyLen: number, ivLen: number): boolean {
+  if (!NODE_CIPHERS.has(name)) return false;
+  try {
+    createCipheriv(name, new Uint8Array(keyLen), new Uint8Array(ivLen)).final();
+    return true;
+  } catch {
+    return false;
+  }
+}
+const NODE_CFB = new Set([16, 24, 32].filter((l) => nodeCipherWorks(`aes-${l * 8}-cfb`, l, 16)));
 const CANARY_BEFORE = 0xa5;
 const CANARY_AFTER = 0x5a;
 const BOUNDARY_LENS = [
@@ -372,9 +383,11 @@ describe('property', () => {
               eql(cbc(kW.view, iv16W.view).decrypt(ct), msg);
 
               const cfbCt = cfb(kW.view, iv16W.view).encrypt(mW.view);
-              const ncfb = createCipheriv(`aes-${bits}-cfb`, key, iv16);
-              const cfbExp = Uint8Array.from(Buffer.concat([ncfb.update(msg), ncfb.final()]));
-              eql(cfbCt, cfbExp, `aes-${bits}-cfb`);
+              if (NODE_CFB.has(keyLen)) {
+                const ncfb = createCipheriv(`aes-${bits}-cfb`, key, iv16);
+                const cfbExp = Uint8Array.from(Buffer.concat([ncfb.update(msg), ncfb.final()]));
+                eql(cfbCt, cfbExp, `aes-${bits}-cfb`);
+              }
               eql(cfb(kW.view, iv16W.view).decrypt(cfbCt), msg);
             }
 
