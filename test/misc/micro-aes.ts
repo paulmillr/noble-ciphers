@@ -1,9 +1,9 @@
 /**
- * Micro (reference) version of AES with GCM, CBC and CTR modes: byte-oriented
- * FIPS 197 cipher with a computed S-box instead of T-tables, and bigint GF(2^128)
- * math for GHASH instead of limbs. Orders of magnitude slower than `src/aes.ts`,
- * but much smaller and easier to read - provided for auditability.
- * `aes.test.ts` checks the modes stay aligned with the production ones.
+ * Micro (reference) version of AES with GCM, GCM-SIV, CBC, CTR, GHASH, and POLYVAL:
+ * byte-oriented FIPS 197 cipher with a computed S-box instead of T-tables, and bigint
+ * GF(2^128) math for GHASH/POLYVAL instead of limbs. Orders of magnitude slower than
+ * `src/aes.ts`, but much smaller and easier to read - provided for auditability.
+ * `aes.test.ts` and `polyval.test.ts` check they stay aligned with production.
  *
  * Intentionally dependency-free, like `micro-ciphers.ts`: helpers from
  * `src/utils.ts` are re-implemented here in their simplest (slower) form,
@@ -49,6 +49,15 @@ function bytesToNumberBE(bytes: Uint8Array): bigint {
 function numberToBytesBE(n: bigint, len: number): Uint8Array {
   const res = new Uint8Array(len);
   for (let i = len - 1; i >= 0; i--) {
+    res[i] = Number(n & BigInt(0xff));
+    n >>= BigInt(8);
+  }
+  return res;
+}
+
+function numberToBytesLE(n: bigint, len: number): Uint8Array {
+  const res = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
     res[i] = Number(n & BigInt(0xff));
     n >>= BigInt(8);
   }
@@ -276,6 +285,94 @@ function ghash(H: bigint, ...segments: Uint8Array[]): Uint8Array {
     }
   }
   return numberToBytesBE(acc, 16);
+}
+
+/** SP 800-38D §6.4 GHASH, identical to `ghash` from `src/_polyval.ts`. */
+export function ghash_small(msg: Uint8Array, key: Uint8Array): Uint8Array {
+  abytes(key, 16);
+  abytes(msg);
+  return ghash(bytesToNumberBE(key), msg);
+}
+
+/** RFC 8452 Appendix A: POLYVAL via GHASH(mulX_GHASH(ByteReverse(H)), ByteReverse(blocks)). */
+function polyvalSegments(key: Uint8Array, ...segments: Uint8Array[]): Uint8Array {
+  const hRev = bytesToNumberBE(key.slice().reverse());
+  const H = hRev & BigInt(1) ? (hRev >> BigInt(1)) ^ R : hRev >> BigInt(1);
+  let acc = BigInt(0);
+  for (const seg of segments) {
+    for (let i = 0; i < seg.length; i += 16) {
+      const b = new Uint8Array(16);
+      b.set(seg.subarray(i, i + 16));
+      acc = gmul(acc ^ bytesToNumberBE(b.reverse()), H);
+    }
+  }
+  return numberToBytesBE(acc, 16).reverse();
+}
+
+/** RFC 8452 §3 POLYVAL, identical to `polyval` from `src/_polyval.ts`. */
+export function polyval_small(msg: Uint8Array, key: Uint8Array): Uint8Array {
+  abytes(key, 16);
+  abytes(msg);
+  return polyvalSegments(key, msg);
+}
+
+/** RFC 8452 §4 length block: LE64(aad in bits) || LE64(msg in bits). */
+const sivLengths = (aBytes: number, bBytes: number) =>
+  concatBytes(numberToBytesLE(BigInt(aBytes * 8), 8), numberToBytesLE(BigInt(bBytes * 8), 8));
+
+/**
+ * AES-GCM-SIV mode (RFC 8452, plus AES-192 extension), identical to `gcmsiv` from
+ * `src/aes.ts` (compared in aes.test.ts).
+ */
+export function gcmsiv_small(
+  key: Uint8Array,
+  nonce: Uint8Array,
+  AAD: Uint8Array = new Uint8Array(0)
+): MicroCipher {
+  abytes(nonce, 12);
+  const { rk, rounds } = expandKey(key);
+  const deriveBlock = (ctr: number) =>
+    encryptBlock(rk, rounds, concatBytes(numberToBytesLE(BigInt(ctr), 4), nonce)).subarray(0, 8);
+  const authKey = concatBytes(deriveBlock(0), deriveBlock(1));
+  const encParts: Uint8Array[] = [];
+  for (let i = 0, ctr = 2; i < key.length; i += 8, ctr++) encParts.push(deriveBlock(ctr));
+  const enc = expandKey(concatBytes(...encParts));
+  const E = (b: Uint8Array) => encryptBlock(enc.rk, enc.rounds, b);
+  const computeTag = (plaintext: Uint8Array) => {
+    const s = polyvalSegments(authKey, AAD, plaintext, sivLengths(AAD.length, plaintext.length));
+    for (let i = 0; i < 12; i++) s[i] ^= nonce[i];
+    s[15] &= 0x7f;
+    return E(s);
+  };
+  const ctrLE = (tag: Uint8Array, data: Uint8Array) => {
+    const c = tag.slice();
+    c[15] |= 0x80;
+    const out = new Uint8Array(data.length);
+    for (let pos = 0; pos < data.length; pos += 16) {
+      const ks = E(c);
+      const lim = Math.min(16, data.length - pos);
+      for (let j = 0; j < lim; j++) out[pos + j] = data[pos + j] ^ ks[j];
+      for (let i = 0; i < 4; i++) {
+        c[i] = (c[i] + 1) & 0xff;
+        if (c[i]) break;
+      }
+    }
+    return out;
+  };
+  return {
+    encrypt(plaintext: Uint8Array): Uint8Array {
+      const tag = computeTag(plaintext);
+      return concatBytes(ctrLE(tag, plaintext), tag);
+    },
+    decrypt(combined: Uint8Array): Uint8Array {
+      if (combined.length < 16) throw new Error('aes/gcmsiv: ciphertext less than tagLen');
+      const ciphertext = combined.subarray(0, -16);
+      const tag = combined.subarray(-16);
+      const plaintext = ctrLE(tag, ciphertext);
+      if (!equalBytes(tag, computeTag(plaintext))) throw new Error('invalid polyval tag');
+      return plaintext;
+    },
+  };
 }
 
 /** SP 800-38D length block: BE64(a in bits) || BE64(b in bits). */

@@ -391,30 +391,39 @@ export function generate() {
   ].join('\n');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+export function checkSource() {
   verifyMath();
   const generated = generate();
   const target = new URL('../../src/_poly1305.ts', import.meta.url);
+  const source = readFileSync(target, 'utf8');
+  const start = source.indexOf(START);
+  const end = source.indexOf(END, start);
+  assert.notEqual(start, -1, `missing source marker: ${START}`);
+  assert.notEqual(end, -1, `missing source marker: ${END}`);
+  assert.equal(source.slice(start, end + END.length), generated);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv[2] === '--check') {
-    const source = readFileSync(target, 'utf8');
-    const start = source.indexOf(START);
-    const end = source.indexOf(END, start);
-    assert.notEqual(start, -1, `missing source marker: ${START}`);
-    assert.notEqual(end, -1, `missing source marker: ${END}`);
-    assert.equal(source.slice(start, end + END.length), generated);
+    checkSource();
     console.log('src/_poly1305.ts 6x22-bit field kernels match generator');
-  } else if (process.argv[2] === '--write') {
-    const source = readFileSync(target, 'utf8');
-    const start = source.indexOf(START);
-    const end = source.indexOf(END, start);
-    assert.notEqual(start, -1, `missing source marker: ${START}`);
-    assert.notEqual(end, -1, `missing source marker: ${END}`);
-    writeFileSync(target, source.slice(0, start) + generated + source.slice(end + END.length));
-    console.log('updated src/_poly1305.ts 6x22-bit field kernels');
-  } else if (process.argv.length === 2) {
-    console.log(generated);
   } else {
-    console.error('Usage: node test/misc/unrolled-poly1305.js [--check|--write]');
-    process.exitCode = 1;
+    verifyMath();
+    const generated = generate();
+    const target = new URL('../../src/_poly1305.ts', import.meta.url);
+    if (process.argv[2] === '--write') {
+      const source = readFileSync(target, 'utf8');
+      const start = source.indexOf(START);
+      const end = source.indexOf(END, start);
+      assert.notEqual(start, -1, `missing source marker: ${START}`);
+      assert.notEqual(end, -1, `missing source marker: ${END}`);
+      writeFileSync(target, source.slice(0, start) + generated + source.slice(end + END.length));
+      console.log('updated src/_poly1305.ts 6x22-bit field kernels');
+    } else if (process.argv.length === 2) {
+      console.log(generated);
+    } else {
+      console.error('Usage: node test/misc/unrolled-poly1305.js [--check|--write]');
+      process.exitCode = 1;
+    }
   }
 }

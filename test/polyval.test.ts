@@ -3,6 +3,7 @@ import { deepStrictEqual as eql, throws } from 'node:assert';
 import { pathToFileURL } from 'node:url';
 import { _toGHASHKey, ghash, Polyval, polyval } from '../src/_polyval.ts';
 import * as utils from '../src/utils.ts';
+import { ghash_small, polyval_small } from './misc/micro-aes.ts';
 import { json } from './utils.ts';
 
 const hex = { decode: utils.hexToBytes, encode: utils.bytesToHex };
@@ -158,6 +159,36 @@ export function test(
         }
         eql(h1.digest(), oneShot1);
         eql(h2.digest(), oneShot2);
+      }
+    });
+
+    it('matches micro-aes reference across 512B tier promotion & unaligned inputs', () => {
+      const keys = [
+        hex.decode('25629347589242761d31f826ba4b757b'),
+        new Uint8Array(16).fill(0xff),
+        new Uint8Array(16),
+      ];
+      for (const key of keys) {
+        for (const len of [0, 1, 15, 16, 17, 64, 511, 512, 513, 640, 1025]) {
+          const msg = Uint8Array.from({ length: len }, (_, i) => (i * 43 + 17) & 0xff);
+          const unaligned = Uint8Array.from({ length: len + 3 }, (_, i) =>
+            i >= 3 ? msg[i - 3] : 0xff
+          ).subarray(3);
+          for (const [name, fn, refFn] of [
+            ['ghash', ghash, ghash_small],
+            ['polyval', polyval, polyval_small],
+          ] as const) {
+            const expected = refFn(msg, key);
+            eql(fn(msg, key), expected, `${name} one-shot len=${len}`);
+            eql(fn(unaligned, key), expected, `${name} unaligned len=${len}`);
+            if (len >= 512) {
+              const h = fn.create(key, 16);
+              h.update(msg.subarray(0, 512));
+              h.update(msg.subarray(512));
+              eql(h.digest(), expected, `${name} promoted len=${len}`);
+            }
+          }
+        }
       }
     });
 

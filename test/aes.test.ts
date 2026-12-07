@@ -1,11 +1,12 @@
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { deepStrictEqual as eql, throws } from 'node:assert';
 import { createCipheriv, createDecipheriv } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { __TESTS, aeskw, aeskwp, cbc, cfb, ctr, ecb, gcm, gcmsiv, unsafe } from '../src/aes.ts';
 import { bytesToHex, concatBytes, hexToBytes } from '../src/utils.ts';
 import * as web from '../src/webcrypto.ts';
-import { cbc_small, ctr_small, gcm_small } from './misc/micro-aes.ts';
+import { cbc_small, ctr_small, gcm_small, gcmsiv_small } from './misc/micro-aes.ts';
 import { json, jsonGZ } from './utils.ts';
 
 // https://datatracker.ietf.org/doc/html/rfc8452#appendix-C
@@ -595,6 +596,60 @@ export function test(
         corrupt[corrupt.length - 1] ^= 1;
         throws(() => gcm_small(key, nonce).decrypt(corrupt), /invalid tag/);
       });
+      it('gcmsiv_small matches gcmsiv', () => {
+        for (const keyLen of [16, 24, 32]) {
+          const key = buf(keyLen, 1);
+          const nonce = buf(12, 2);
+          for (const aad of [undefined, buf(13, 4)]) {
+            for (const len of [...LENS, 512, 513]) {
+              const data = buf(len, 3);
+              const label = `${keyLen}/${aad ? 'aad' : 'no-aad'}/${len}`;
+              const exp = gcmsiv(key, nonce, aad).encrypt(data);
+              eql(gcmsiv_small(key, nonce, aad).encrypt(data), exp, `encrypt ${label}`);
+              eql(gcmsiv_small(key, nonce, aad).decrypt(exp), data, `decrypt ${label}`);
+            }
+          }
+        }
+        const key = buf(32, 1);
+        const nonce = buf(12, 2);
+        const corrupt = gcmsiv_small(key, nonce).encrypt(buf(10, 3));
+        corrupt[corrupt.length - 1] ^= 1;
+        throws(() => gcmsiv_small(key, nonce).decrypt(corrupt), /invalid polyval tag/);
+      });
+      it('ctr/cbc/gcm/gcmsiv match micro-aes across 256-block (> 4 KB) unaligned & wrap boundaries', () => {
+        const ivWrap = hex.decode('00112233445566778899aabbfffffefe');
+        const nonce12 = ivWrap.subarray(0, 12);
+        const backing = buf(4373, 5);
+        const data = backing.subarray(3, 4372); // 4369 bytes: unaligned, > 256 blocks, partial tail
+        const aad = backing.subarray(1, 530); // > 512B to exercise Quarter-M8 on AAD too
+        for (const keyLen of [16, 24, 32]) {
+          const key = buf(keyLen, 11);
+          const ctrCt = ctr(key, ivWrap).encrypt(data);
+          eql(ctrCt, ctr_small(key, ivWrap).encrypt(data), `ctr ${keyLen}`);
+          eql(ctr(key, ivWrap).decrypt(ctrCt), data, `ctr dec ${keyLen}`);
+
+          const cbcCt = cbc(key, ivWrap).encrypt(data);
+          eql(cbcCt, cbc_small(key, ivWrap).encrypt(data), `cbc ${keyLen}`);
+          eql(cbc(key, ivWrap).decrypt(cbcCt), data, `cbc dec ${keyLen}`);
+
+          const gcmCt = gcm(key, nonce12, aad).encrypt(data);
+          eql(gcmCt, gcm_small(key, nonce12, aad).encrypt(data), `gcm ${keyLen}`);
+          eql(gcm(key, nonce12, aad).decrypt(gcmCt), data, `gcm dec ${keyLen}`);
+
+          const sivCt = gcmsiv(key, nonce12, aad).encrypt(data);
+          eql(sivCt, gcmsiv_small(key, nonce12, aad).encrypt(data), `gcmsiv ${keyLen}`);
+          eql(gcmsiv(key, nonce12, aad).decrypt(sivCt), data, `gcmsiv dec ${keyLen}`);
+        }
+      });
+      if (variant === 'noble') {
+        it('unrolled AES generator matches src/aes.ts', async () => {
+          const direct = new URL('./misc/unrolled-aes.js', import.meta.url);
+          const fromCompiled = new URL('../../misc/unrolled-aes.js', import.meta.url);
+          const genUrl = existsSync(direct) ? direct : fromCompiled;
+          const { checkSource } = await import(genUrl.href);
+          checkSource();
+        });
+      }
     });
     describe('AESKW', () => {
       it('RFC3394', () => {

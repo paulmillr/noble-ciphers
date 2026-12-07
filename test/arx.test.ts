@@ -1,6 +1,7 @@
 import { describe, it } from '@paulmillr/jsbt/test.js';
 import { base64 } from '@scure/base';
 import { deepStrictEqual as eql, throws } from 'node:assert';
+import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { createCipher, createPRG } from '../src/_arx.ts';
@@ -750,6 +751,66 @@ export function test(
       const r2 = poly1305.create(key).update(d1).update(d2).update(d3).digest();
       eql(hex.encode(r1), hex.encode(r2));
     });
+
+    it('matches poly1305_small across 128B 2-way, > 4 KB unaligned, splits, and extremal 0xff inputs', () => {
+      const keys = [
+        Uint8Array.from({ length: 32 }, (_, i) => (i * 19 + 7) & 0xff),
+        new Uint8Array(32).fill(0xff),
+        Uint8Array.from({ length: 32 }, (_, i) => (i < 16 ? 0xff : 0x00)),
+      ];
+      for (const key of keys) {
+        for (const len of [0, 15, 16, 127, 128, 129, 144, 160, 4129]) {
+          const msg = Uint8Array.from({ length: len }, (_, i) =>
+            key[0] === 0xff && len <= 160 ? 0xff : (i * 37 + 11) & 0xff
+          );
+          const unaligned = Uint8Array.from({ length: len + 3 }, (_, i) =>
+            i >= 3 ? msg[i - 3] : 0xa5
+          ).subarray(3);
+          const expected = poly1305_small(msg, key);
+          eql(poly1305(msg, key), expected, `one-shot len=${len}`);
+          eql(poly1305(unaligned, key), expected, `unaligned len=${len}`);
+          if (len >= 128) {
+            const h = poly1305.create(key);
+            h.update(msg.subarray(0, 5));
+            h.update(unaligned.subarray(5, 138));
+            h.update(msg.subarray(138));
+            eql(h.digest(), expected, `split len=${len}`);
+          }
+        }
+      }
+    });
+
+    it('chacha20poly1305 / xchacha20poly1305 match micro references across 128B & > 4 KB unaligned payloads/AAD', () => {
+      const key = Uint8Array.from({ length: 32 }, (_, i) => (i * 23 + 3) & 0xff);
+      const backing = Uint8Array.from({ length: 4135 }, (_, i) => (i * 41 + 9) & 0xff);
+      const aadBig = backing.subarray(1, 146); // 145B unaligned (>= 128B 2-way)
+      for (const [name, prod, ref, nonceLen] of [
+        ['chacha20poly1305', chacha20poly1305, chacha20poly1305_small, 12],
+        ['xchacha20poly1305', xchacha20poly1305, xchacha20poly1305_small, 24],
+      ] as const) {
+        const nonce = Uint8Array.from({ length: nonceLen }, (_, i) => (i * 13 + 5) & 0xff);
+        for (const len of [0, 127, 128, 129, 160, 4129]) {
+          const msg = backing.subarray(3, len + 3); // unaligned; 4129B crosses 4 KB CHUNK_U8
+          for (const aad of [undefined, aadBig]) {
+            const label = `${name} len=${len} aad=${aad ? aad.length : 0}`;
+            const exp = ref(key, nonce, aad).encrypt(msg);
+            const got = prod(key, nonce, aad).encrypt(msg);
+            eql(got, exp, `encrypt ${label}`);
+            eql(prod(key, nonce, aad).decrypt(exp), msg, `decrypt ${label}`);
+          }
+        }
+      }
+    });
+
+    if (variant === 'noble') {
+      it('unrolled Poly1305 generator matches src/_poly1305.ts', async () => {
+        const direct = new URL('./misc/unrolled-poly1305.js', import.meta.url);
+        const fromCompiled = new URL('../../misc/unrolled-poly1305.js', import.meta.url);
+        const genUrl = existsSync(direct) ? direct : fromCompiled;
+        const { checkSource } = await import(genUrl.href);
+        checkSource();
+      });
+    }
 
     const t = (name, testVectors, cipher) => {
       describe(name, () => {

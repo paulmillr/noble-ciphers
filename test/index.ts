@@ -8,6 +8,7 @@ import './ff1.test.ts';
 import { test as mac } from './mac.test.ts';
 import { test as polyval } from './polyval.test.ts';
 import './prng.test.ts';
+import './property.test.ts';
 import { test as siv } from './siv.test.ts';
 import { test as utils } from './utils.test.ts';
 import { test as webcrypto } from './webcrypto.test.ts';

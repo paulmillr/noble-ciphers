@@ -93,6 +93,9 @@ export function test(
     keyLen: 32,
     args: [{ disablePadding: true }],
     blockSize: 16,
+    // managedNonce() reads the nonce from the ciphertext prefix; decrypt inputs shorter
+    // than this are rejected as a bad nonce before any block-size check can run.
+    managedNonceLength: cbc.nonceLength,
     withOutput: false,
   };
 
@@ -155,8 +158,10 @@ export function test(
           it(`${k}: wrong blockSize`, () => {
             const { c } = initCipher(opts);
             const msg = new Uint8Array(opts.blockSize - 1).fill(12);
-            throws(() => c.encrypt(msg));
-            throws(() => c.decrypt(msg));
+            // Keep a full nonce prefix so decrypt reaches the block-size check, not the nonce check.
+            const ct = new Uint8Array((opts.managedNonceLength || 0) + opts.blockSize - 1).fill(12);
+            throws(() => c.encrypt(msg), /invalid plaintext length|plaintext must be multiple of/);
+            throws(() => c.decrypt(ct), /invalid ciphertext length|ciphertext must be multiple of/);
           });
         }
         it(`${k}: round-trip`, () => {
@@ -728,17 +733,18 @@ export function test(
         describe(k, () => {
           // Constructor tests
           it('reject invalid key', () => {
-            const nonce = new Uint8Array(fn.nonceLength);
-            const aad = new Uint8Array(16);
+            // Nonce-less ciphers (ecb, aeskw, aeskwp) must not get a nonce: an extra byte array
+            // is rejected as "AAD not supported" before the key length is ever checked.
+            const nonceArgs = fn.nonceLength ? [new Uint8Array(fn.nonceLength)] : [];
 
             for (const invalid of INVALID_BYTE_ARRAYS) {
-              throws(() => fn(invalid, nonce), 'non-u8a');
+              throws(() => fn(invalid, ...nonceArgs), 'non-u8a');
             }
 
-            // Test wrong key length
-            const msg = new Uint8Array(1);
-            throws(() => fn(new Uint8Array(keyLen + 1), nonce).encrypt(msg), 'key length + 1');
-            throws(() => fn(new Uint8Array(keyLen - 1), nonce).encrypt(msg), 'key length - 1');
+            // Test wrong key length; aeskw needs >= 16 bytes so encrypt reaches key expansion.
+            const msg = new Uint8Array(16);
+            for (const len of [keyLen + 1, keyLen - 1])
+              throws(() => fn(new Uint8Array(len), ...nonceArgs).encrypt(msg), /key" expected/);
           });
 
           if (fn.nonceLength) {
@@ -763,9 +769,11 @@ export function test(
               const key = new Uint8Array(keyLen);
               const nonce = new Uint8Array(fn.nonceLength);
 
+              // INVALID_BYTE_ARRAYS starts with null; the old `if (invalid == null) return;` exited
+              // on the first item, so no AAD was ever checked. Only undefined (no AAD) is valid.
               for (const invalid of INVALID_BYTE_ARRAYS) {
-                if (invalid == null) return;
-                throws(() => fn(key, nonce, invalid));
+                if (invalid === undefined) continue;
+                throws(() => fn(key, nonce, invalid), { name: 'TypeError', message: /AAD/ });
               }
             });
           }
@@ -802,16 +810,23 @@ export function test(
             }
           });
 
-          if (opts.blockSize) {
+          // Previously gated on `opts.disablePadding`, which no entry sets, so the assertions never
+          // ran. Block-size limits apply to unpadded ECB/CBC and to AES-KW (8-byte semiblocks).
+          const noPadding = fn === cbc || fn === ecb;
+          if (opts.blockSize || noPadding) {
             it('validate block size on encrypt', () => {
               const key = new Uint8Array(keyLen);
-              const nonce = fn.nonceLength ? new Uint8Array(fn.nonceLength) : undefined;
-              const cipher = nonce ? fn(key, nonce) : fn(key);
-
-              // Test invalid block size if padding is disabled
-              if (opts.disablePadding) {
-                throws(() => cipher.encrypt(new Uint8Array(opts.blockSize - 1)));
-                throws(() => cipher.encrypt(new Uint8Array(opts.blockSize + 1)));
+              const nonceArgs = fn.nonceLength ? [new Uint8Array(fn.nonceLength)] : [];
+              const extra = noPadding ? [{ disablePadding: true }] : [];
+              const blockSize = opts.blockSize || fn.blockSize;
+              for (const len of [blockSize - 1, blockSize + 1]) {
+                // Fresh instance per call: encrypt() is single-use, so a reused instance would
+                // reject the second call as "encrypt() twice" regardless of its length.
+                const cipher = fn(key, ...nonceArgs, ...extra);
+                throws(
+                  () => cipher.encrypt(new Uint8Array(len)),
+                  /invalid plaintext length|plaintext must be multiple of/
+                );
               }
             });
           }

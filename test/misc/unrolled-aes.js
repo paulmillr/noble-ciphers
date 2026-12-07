@@ -549,26 +549,36 @@ function checkRegion(source, startMarker, endMarker, generated) {
   assert.equal(source.slice(start, end + endMarker.length), generated);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+export function checkSource() {
   verifyMath();
   const ctrCode = generateCtr();
   const cbcCode = generateCbc();
   const target = new URL('../../src/aes.ts', import.meta.url);
+  const source = readFileSync(target, 'utf8');
+  checkRegion(source, CTR_START, CTR_END, ctrCode);
+  checkRegion(source, CBC_START, CBC_END, cbcCode);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv[2] === '--check') {
-    const source = readFileSync(target, 'utf8');
-    checkRegion(source, CTR_START, CTR_END, ctrCode);
-    checkRegion(source, CBC_START, CBC_END, cbcCode);
+    checkSource();
     console.log('src/aes.ts universal flat-loop CTR and CBC kernels match generator');
-  } else if (process.argv[2] === '--write') {
-    let source = readFileSync(target, 'utf8');
-    source = replaceRegion(source, CTR_START, CTR_END, ctrCode);
-    source = replaceRegion(source, CBC_START, CBC_END, cbcCode);
-    writeFileSync(target, source);
-    console.log('updated src/aes.ts universal flat-loop CTR and CBC kernels');
-  } else if (process.argv.length === 2) {
-    console.log(ctrCode + '\n\n' + cbcCode);
   } else {
-    console.error('Usage: node test/misc/unrolled-aes.js [--check|--write]');
-    process.exitCode = 1;
+    verifyMath();
+    const ctrCode = generateCtr();
+    const cbcCode = generateCbc();
+    const target = new URL('../../src/aes.ts', import.meta.url);
+    if (process.argv[2] === '--write') {
+      let source = readFileSync(target, 'utf8');
+      source = replaceRegion(source, CTR_START, CTR_END, ctrCode);
+      source = replaceRegion(source, CBC_START, CBC_END, cbcCode);
+      writeFileSync(target, source);
+      console.log('updated src/aes.ts universal flat-loop CTR and CBC kernels');
+    } else if (process.argv.length === 2) {
+      console.log(ctrCode + '\n\n' + cbcCode);
+    } else {
+      console.error('Usage: node test/misc/unrolled-aes.js [--check|--write]');
+      process.exitCode = 1;
+    }
   }
 }

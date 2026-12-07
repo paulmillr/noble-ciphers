@@ -249,14 +249,16 @@ export function test(variant = 'noble', platform = { cmac }, { describe, it } = 
       });
     });
 
+    // Shared by "Verification" and "Error handling": defined here so both describe blocks see it.
+    function cmac_verify(key: Uint8Array, message: Uint8Array, tag: Uint8Array): boolean {
+      abytes(tag, 16, 'tag');
+      const computedTag = cmac(message, key);
+      const result = equalBytes(computedTag, tag);
+      clean(computedTag);
+      return result;
+    }
+
     describe('Verification', () => {
-      function cmac_verify(key: Uint8Array, message: Uint8Array, tag: Uint8Array): boolean {
-        abytes(tag, 16, 'tag');
-        const computedTag = cmac(message, key);
-        const result = equalBytes(computedTag, tag);
-        clean(computedTag);
-        return result;
-      }
       it('verify correct tags', () => {
         const message = hexToBytes('6bc1bee22e409f96e93d7e117393172a');
         const tag = hexToBytes('070a16b46b4d4144f79bdd9dd04a287c');
@@ -297,8 +299,13 @@ export function test(variant = 'noble', platform = { cmac }, { describe, it } = 
 
       it('reject invalid tag lengths in verify', () => {
         const message = hexToBytes('6bc1bee22e409f96e93d7e117393172a');
-        throws(() => cmac_verify(RFC4493_KEY, message, new Uint8Array(15)));
-        throws(() => cmac_verify(RFC4493_KEY, message, new Uint8Array(17)));
+        // Match the tag-length error: previously cmac_verify was out of scope here, so a
+        // ReferenceError satisfied throws() without ever checking the tag length.
+        for (const len of [15, 17])
+          throws(() => cmac_verify(RFC4493_KEY, message, new Uint8Array(len)), {
+            name: 'RangeError',
+            message: `"tag" expected Uint8Array of length 16, got length=${len}`,
+          });
       });
 
       it('prevent use after destroy', () => {
