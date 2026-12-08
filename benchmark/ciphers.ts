@@ -37,15 +37,10 @@ async function main() {
     await bench('aes-gcm-siv-256', () => gcmsiv(key, nonce).encrypt(buf));
     await bench('aes-siv-256', () => aessiv(key, nonce, nonce16, nonce24).encrypt(buf));
 
-    subsection('Unauthenticated encryption');
     await bench('chacha20', () => chacha20(key, nonce, buf));
     await bench('aes-cbc-256', () => cbc(key, nonce16).encrypt(buf));
     await bench('aes-ctr-256', () => ctr(key, nonce16).encrypt(buf));
 
-    subsection('Random number generator');
-    const rng8 = rngChacha8();
-    const len = buf.length;
-    await bench('rngChacha8', () => rng8.randomBytes(len));
     if (size === '1MB') {
       subsection('Wrapper over built-in webcrypto');
       await bench('webcrypto ctr-256', () => aesw.ctr(key, nonce16).encrypt(buf));
