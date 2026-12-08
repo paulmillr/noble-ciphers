@@ -3,7 +3,7 @@
 Audited & minimal JS implementation of Salsa20, ChaCha and AES.
 
 - 🔒 [**Audited**](#security) by an independent security firm
-- 🪶 Minimal: 3KB (gzipped) ChaCha, unused code is excluded from your builds
+- 🪶 Minimal: 2.5KB (gzipped) ChaCha, unused code is excluded from your builds
 - 🏎 Fast: hand-optimized for caveats of JS engines
 - 🔍 Reliable: cross-library / wycheproof tests ensure correctness
 - 💼 AES: ECB, CBC, CTR, CFB, GCM, GCM-SIV & AES-SIV, AESKW, AESKWP, FF1
@@ -306,65 +306,7 @@ const ciphertext = chacha.encrypt(data);
 const data_ = chacha.decrypt(ciphertext);
 ```
 
-### Specs
-
-- Salsa20 & XSalsa20: [website](https://cr.yp.to/snuffle.html), [XSalsa PDF](https://cr.yp.to/snuffle/xsalsa-20110204.pdf)
-- ChaCha20 & XChaCha20: [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439), [website](https://cr.yp.to/chacha.html), [XChaCha draft](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha)
-- AES: [FIPS 197](https://csrc.nist.gov/files/pubs/fips/197/final/docs/fips-197.pdf)
-- AES-GCM: [NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf)
-- AES-GCM-SIV: [RFC 8452](https://www.rfc-editor.org/rfc/rfc8452)
-- AES-SIV: [RFC 5297](https://www.rfc-editor.org/rfc/rfc5297)
-- AESKW: [RFC 3394](https://www.rfc-editor.org/rfc/rfc3394)
-- AESKWP: [RFC 5649](https://www.rfc-editor.org/rfc/rfc5649)
-- FF1: [NIST SP 800-38G](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-38G.pdf)
-- Poly1305: [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439), [website](https://cr.yp.to/mac.html)
-- GHash: [NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf)
-- Polyval: [RFC 8452](https://www.rfc-editor.org/rfc/rfc8452)
-
 ## Internals
-
-### Picking a cipher
-
-We suggest to use **XChaCha20-Poly1305** because it's very fast and allows random nonces.
-**AES-GCM-SIV** is also a good idea, because it provides resistance against nonce reuse.
-**AES-GCM** is a good option when those two are not available.
-
-### How to encrypt properly
-
-- Use unpredictable key with enough entropy
-  - Random key must be using cryptographically secure random number generator (CSPRNG), not `Math.random` etc.
-  - Non-random key generated from KDF is fine
-  - Re-using key is fine, but be aware of rules for cryptographic key wear-out and [encryption limits](#encryption-limits)
-- Use new nonce every time and don't repeat it
-  - Nonce (aka initialization vector / IV) must never repeat for the same key:
-    an attacker can XOR two ciphertexts encrypted under a repeating (key, nonce) pair
-    and break encryption
-  - chacha and salsa20 are fine for sequential counters that _never_ repeat: `01, 02...`
-    But it's not always possible to store the current counter value:
-    e.g. in decentralized, unsyncable systems
-  - Random nonces are risky for 96-bit / 12-byte nonces of ChaCha20 and AES-GCM:
-    chance of collision is too high. It's even higher for 64-bit nonces,
-    which GCM allows - don't use them
-  - To safely use random nonces, utilize XSalsa20, XChaCha or AES-SIV:
-    192-bit nonces minimize the chance of collision.
-    When eXtended-nonce algorithms are not available, rotate keys often:
-    hkdf would work great for this case
-  - AES-GCM should use 12-byte nonces: smaller nonces are security risk
-- Prefer authenticated encryption (AEAD)
-  - Good: chacha20poly1305, GCM, GCM-SIV, ChaCha+HMAC, CTR+HMAC, CBC+HMAC
-  - Bad: chacha20, raw CTR, raw CBC
-  - Flipping bits or ciphertext substitution won't be detected in unauthenticated ciphers
-  - Polynomial MACs are not perfect for every situation:
-    they lack Random Key Robustness: the MAC can be forged, and can't
-    be used in PAKE schemes. See
-    [invisible salamanders attack](https://keymaterial.net/2020/09/07/invisible-salamanders-in-aes-gcm-siv/).
-    To combat salamanders, `hash(key)` can be included in ciphertext,
-    however, this would violate ciphertext indistinguishability:
-    an attacker would know which key was used - so `HKDF(key, i)`
-    could be used instead.
-- Don't re-use keys between different protocols
-  - For example, using ECDH key in AES can be bad
-  - Use hkdf or, at least, a hash function to create sub-key instead
 
 ### Encryption limits
 
@@ -388,6 +330,21 @@ of a random function.
   - `2**23` (8M) messages for `2**-50` chance, `2**32.5` (4B) for `2**-32.5` chance
 
 Check out [draft-irtf-cfrg-aead-limits](https://datatracker.ietf.org/doc/draft-irtf-cfrg-aead-limits/) for details.
+
+### Specs
+
+- Salsa20 & XSalsa20: [website](https://cr.yp.to/snuffle.html), [XSalsa PDF](https://cr.yp.to/snuffle/xsalsa-20110204.pdf)
+- ChaCha20 & XChaCha20: [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439), [website](https://cr.yp.to/chacha.html), [XChaCha draft](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha)
+- AES: [FIPS 197](https://csrc.nist.gov/files/pubs/fips/197/final/docs/fips-197.pdf)
+- AES-GCM: [NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf)
+- AES-GCM-SIV: [RFC 8452](https://www.rfc-editor.org/rfc/rfc8452)
+- AES-SIV: [RFC 5297](https://www.rfc-editor.org/rfc/rfc5297)
+- AESKW: [RFC 3394](https://www.rfc-editor.org/rfc/rfc3394)
+- AESKWP: [RFC 5649](https://www.rfc-editor.org/rfc/rfc5649)
+- FF1: [NIST SP 800-38G](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-38G.pdf)
+- Poly1305: [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439), [website](https://cr.yp.to/mac.html)
+- GHash: [NIST SP 800-38D](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf)
+- Polyval: [RFC 8452](https://www.rfc-editor.org/rfc/rfc8452)
 
 ## Security
 
