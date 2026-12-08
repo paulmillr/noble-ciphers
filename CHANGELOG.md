@@ -2,20 +2,24 @@
 
 ## 2.5.0 (2026-12-06)
 
-Massive speed-up of Poly1305-based AEADs: up to 3.9x!
+1. Massive speed-up of AES and Poly1305-based AEADs: up to 3.6x!
+2. - **TypeScript 5.7+ is required**. Inputs are typed as `Uint8Array`, outputs as `Uint8Array<ArrayBuffer>`.
+   Internal use of `TArg` / `TRet` was dropped; the types remain exported.
+3. Fix many minor issues (nothing high-severity), including stricter checks for output
+   buffers overlapping key, nonce or AAD. Reported by Anthropic and Openvuln.
 
-Poly1305 hot loops are now unrolled. The unrolled code is generated reproducibly by
+AES, Poly1305 and GHASH hot loops are now unrolled. The unrolled code is generated reproducibly by
 `test/misc/unrolled-poly1305.js`, so the source stays auditable. Bundle size changes:
-chacha got 13% larger (+700 bytes gzipped).
+chacha got 13% larger.
 
-- chacha20poly1305: 3.3x on 64B (2817 → 846 ns), 1.8x on 1MB (332 → 613 MB/s)
-- xchacha20poly1305: 3.9x on 64B (3557 → 912 ns), 1.9x on 1MB (331 → 615 MB/s)
-- xsalsa20poly1305: 1.8x on 1MB (320 → 561 MB/s)
-
-Fix many minor issues (nothing high-severity), including stricter checks for output
-buffers overlapping key, nonce or AAD. Reported by Anthropic and Openvuln.
-
-Require TypeScript 5.7+.
+- chacha20poly1305: 2.8x on 64B (1732 → 615 ns), 1.7x on 1MB (311 → 541 MB/s)
+- xchacha20poly1305: 3.4x on 64B (2265 → 672 ns), 1.7x on 1MB (313 → 531 MB/s)
+- xsalsa20poly1305: 1.7x on 1MB (306 → 511 MB/s)
+- aes-gcm: 3.6x on 64B (4389 → 1219 ns), 2x on 1MB (110 → 221 MB/s)
+- aes-gcm-siv: 3.1x on 64B (5438 → 1778 ns), 2.1x on 1MB (111 → 233 MB/s)
+- aes-ctr: 1.5x on 64B (951 → 637 ns), 2.1x on 1MB (165 → 347 MB/s)
+- aes-cbc: 1.3x on 64B (994 → 777 ns), 2x on 1MB (157 → 319 MB/s)
+- aes-siv: 1.2x on 64B (6451 → 5468 ns), 1.4x on 1MB (97.1 → 140 MB/s)
 
 ## 2.4.0 (2026-08-27)
 

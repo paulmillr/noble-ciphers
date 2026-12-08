@@ -460,62 +460,51 @@ Australian ASD prohibits AES128 [after 2030](https://www.cyber.gov.au/resources-
 npm run benchmark
 ```
 
-Benchmarks measured on Apple M4.
-If you need truly exemplar performance, switch to [awasm-noble](https://github.com/paulmillr/awasm-noble).
+Benchmarks measured on Apple M5.
 
 ```
 # 64B
-xsalsa20poly1305 1470 ns
-chacha20poly1305 1742 ns
-xchacha20poly1305 2306 ns
-aes-gcm-256 4605 ns
-aes-gcm-siv-256 5846 ns
-aes-siv-256 6772 ns
-## Unauthenticated encryption
-chacha20 468 ns
-aes-cbc-256 1019 ns
-aes-ctr-256 953 ns
-## Random number generator
-rngChacha8 479 ns
+xsalsa20poly1305 1379 ns
+chacha20poly1305 615 ns
+xchacha20poly1305 672 ns
+aes-gcm-256 1219 ns
+aes-gcm-siv-256 1778 ns
+aes-siv-256 5468 ns
+chacha20 425 ns
+aes-cbc-256 777 ns
+aes-ctr-256 637 ns
 
 # 1MB
-xsalsa20poly1305 x 341 mib/sec
-chacha20poly1305 x 336 mib/sec
-xchacha20poly1305 x 340 mib/sec
-aes-gcm-256 x 94.8 mib/sec
-aes-gcm-siv-256 x 91.4 mib/sec
-aes-siv-256 x 78.7 mib/sec
-## Unauthenticated encryption
-chacha20 x 808 mib/sec
-aes-cbc-256 x 117 mib/sec
-aes-ctr-256 x 130 mib/sec
-## Random number generator
-rngChacha8 x 1.49 gib/sec
-## Wrapper over built-in webcrypto
-webcrypto ctr-256 x 6.91 gib/sec
-webcrypto cbc-256 x 1.87 gib/sec
-webcrypto gcm-256 x 5.67 gib/sec
+xsalsa20poly1305 x 511 mib/sec
+chacha20poly1305 x 541 mib/sec
+xchacha20poly1305 x 531 mib/sec
+aes-gcm-256 x 221 mib/sec
+aes-gcm-siv-256 x 233 mib/sec
+aes-siv-256 x 140 mib/sec
+chacha20 x 721 mib/sec
+aes-cbc-256 x 319 mib/sec
+aes-ctr-256 x 347 mib/sec
 ```
 
 Compare to other implementations:
 
 ```
 # type=Basic, algorithm=aes-ctr
-node             7,181 mib/sec
-noble-webcrypto  6,834 mib/sec · ≈
-noble            131 mib/sec · -55x
-stablelib        128 mib/sec · -56x
-aesjs            55.3 mib/sec · -130x
+noble-webcrypto  6,005 mib/sec
+node             5,239 mib/sec · -1.1x
+noble            319 mib/sec · -19x
+stablelib        94.9 mib/sec · -63x
+aesjs            44.7 mib/sec · -134x
 
 # type=AEAD, algorithm=AES-GCM
-noble-webcrypto  5,979 mib/sec
-node             5,056 mib/sec · -1.2x
-noble            93.5 mib/sec · -64x
-stablelib        47.1 mib/sec · -127x
+noble-webcrypto  4,604 mib/sec
+node             3,544 mib/sec · -1.3x
+noble            216 mib/sec · -21x
+stablelib        36 mib/sec · -128x
 
 # type=AEAD, algorithm=xsalsa20poly1305
-noble            338 mib/sec
-tweetnacl        211 mib/sec · -1.6x
+noble            476 mib/sec
+tweetnacl        175 mib/sec · -2.7x
 ```
 
 ## Upgrading
