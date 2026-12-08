@@ -447,21 +447,21 @@ Compare to other implementations:
 
 ```
 # type=Basic, algorithm=aes-ctr
-noble-webcrypto  6,005 mib/sec
-node             5,239 mib/sec · -1.1x
-noble            319 mib/sec · -19x
-stablelib        94.9 mib/sec · -63x
-aesjs            44.7 mib/sec · -134x
+noble-webcrypto  6,319 mib/sec
+noble            351 mib/sec · -18x
+stablelib        105 mib/sec · -60x
+forge            58.2 mib/sec · -109x
+aesjs            48.9 mib/sec · -129x
 
 # type=AEAD, algorithm=AES-GCM
-noble-webcrypto  4,604 mib/sec
-node             3,544 mib/sec · -1.3x
-noble            216 mib/sec · -21x
-stablelib        36 mib/sec · -128x
+noble-webcrypto  4,833 mib/sec
+noble            248 mib/sec · -19x
+forge            41.1 mib/sec · -118x
+stablelib        40.1 mib/sec · -121x
 
 # type=AEAD, algorithm=xsalsa20poly1305
-noble            476 mib/sec
-tweetnacl        175 mib/sec · -2.7x
+noble            479 mib/sec
+tweetnacl        180 mib/sec · -2.7x
 ```
 
 ## Upgrading

@@ -18,6 +18,7 @@
     "@stablelib/xsalsa20": "1.0.2",
     "aes-js": "3.1.2",
     "libsodium-wrappers": "0.7.11",
+    "node-forge": "1.4.4",
     "tweetnacl": "1.0.3"
   },
   "version": "0.0.1"

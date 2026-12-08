@@ -9,6 +9,7 @@ import { CTR as STABLE_CTR } from '@stablelib/ctr';
 import { GCM as STABLE_GCM } from '@stablelib/gcm';
 import { XChaCha20Poly1305 as StableXchachaPoly } from '@stablelib/xchacha20poly1305';
 import { default as aesjs } from 'aes-js';
+import { default as forge } from 'node-forge';
 import { createCipheriv, createDecipheriv } from 'node:crypto';
 import { default as tweetnacl } from 'tweetnacl'; // secretbox = xsalsa20-poly1305.
 import * as aes from '../../src/aes.ts';
@@ -71,6 +72,40 @@ const nodeAES = (name, pcks7 = true) => {
       return concatBytes(...[c.update(ciphertext), c.final()].map((i) => Uint8Array.from(i)));
     },
   };
+};
+
+// node-forge works with 'binary' strings
+const toStr = (b) => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('binary');
+const fromStr = (s) => Uint8Array.from(Buffer.from(s, 'binary'));
+const forgeAES = (name, pkcs7 = true) => {
+  const noPad = pkcs7 ? undefined : () => true; // custom pad fn which does nothing
+  const run = (decrypt) => (buf, opts) => {
+    const key = toStr(opts.key);
+    const c = decrypt
+      ? forge.cipher.createDecipher(name, key)
+      : forge.cipher.createCipher(name, key);
+    c.start(opts.iv ? { iv: toStr(opts.iv) } : {});
+    c.update(forge.util.createBuffer(toStr(buf)));
+    if (!c.finish(noPad)) throw new Error('forge: finish failed');
+    return fromStr(c.output.getBytes());
+  };
+  return { encrypt: run(false), decrypt: run(true) };
+};
+const forgeGCM = {
+  encrypt: (buf, opts) => {
+    const c = forge.cipher.createCipher('AES-GCM', toStr(opts.key));
+    c.start({ iv: toStr(opts.iv), tagLength: 128 });
+    c.update(forge.util.createBuffer(toStr(buf)));
+    c.finish();
+    return fromStr(c.output.getBytes() + c.mode.tag.getBytes());
+  },
+  decrypt: (buf, opts) => {
+    const d = forge.cipher.createDecipher('AES-GCM', toStr(opts.key));
+    d.start({ iv: toStr(opts.iv), tag: forge.util.createBuffer(toStr(buf.subarray(-16))) });
+    d.update(forge.util.createBuffer(toStr(buf.subarray(0, -16))));
+    if (!d.finish()) throw new Error('forge: invalid tag');
+    return fromStr(d.output.getBytes());
+  },
 };
 
 // Stablellib doesn't support, so we create simple version
@@ -175,6 +210,7 @@ export const CIPHERS = {
         128: {
           options: { key: buf(16), iv: buf(16) },
           node: nodeAES('aes-128-ctr'),
+          forge: forgeAES('AES-CTR'),
           stablelib: stableCTR,
           aesjs: {
             encrypt: (buf, opts) => new aesjs.ModeOfOperation.ctr(opts.key, opts.iv).encrypt(buf),
@@ -192,6 +228,7 @@ export const CIPHERS = {
         256: {
           options: { key: buf(32), iv: buf(16) },
           node: nodeAES('aes-256-ctr'),
+          forge: forgeAES('AES-CTR'),
           stablelib: stableCTR,
           aesjs: {
             encrypt: (buf, opts) => new aesjs.ModeOfOperation.ctr(opts.key, opts.iv).encrypt(buf),
@@ -213,6 +250,7 @@ export const CIPHERS = {
         128: {
           options: { key: buf(16), iv: buf(16) },
           node: nodeAES('aes-128-cbc'),
+          forge: forgeAES('AES-CBC'),
           stablelib: stableCBC,
           aesjs: {
             encrypt: (buf, opts) =>
@@ -236,6 +274,7 @@ export const CIPHERS = {
         256: {
           options: { key: buf(32), iv: buf(16) },
           node: nodeAES('aes-256-cbc'),
+          forge: forgeAES('AES-CBC'),
           stablelib: stableCBC,
           aesjs: {
             encrypt: (buf, opts) =>
@@ -261,6 +300,7 @@ export const CIPHERS = {
         128: {
           options: { key: buf(16), iv: buf(16), blockSize: 16 },
           node: nodeAES('aes-128-cbc', false),
+          forge: forgeAES('AES-CBC', false),
           aesjs: {
             encrypt: (buf, opts) => new aesjs.ModeOfOperation.cbc(opts.key, opts.iv).encrypt(buf),
             decrypt: (buf, opts) => new aesjs.ModeOfOperation.cbc(opts.key, opts.iv).decrypt(buf),
@@ -275,6 +315,7 @@ export const CIPHERS = {
         256: {
           options: { key: buf(32), iv: buf(16), blockSize: 16 },
           node: nodeAES('aes-256-cbc', false),
+          forge: forgeAES('AES-CBC', false),
           aesjs: {
             encrypt: (buf, opts) => new aesjs.ModeOfOperation.cbc(opts.key, opts.iv).encrypt(buf),
             decrypt: (buf, opts) => new aesjs.ModeOfOperation.cbc(opts.key, opts.iv).decrypt(buf),
@@ -293,6 +334,7 @@ export const CIPHERS = {
         128: {
           options: { key: buf(16), iv: null },
           node: nodeAES('aes-128-ecb'),
+          forge: forgeAES('AES-ECB'),
           stablelib: stableECB,
           aesjs: {
             encrypt: (buf, opts) =>
@@ -308,6 +350,7 @@ export const CIPHERS = {
         256: {
           options: { key: buf(32), iv: null },
           node: nodeAES('aes-256-ecb'),
+          forge: forgeAES('AES-ECB'),
           stablelib: stableECB,
           aesjs: {
             encrypt: (buf, opts) =>
@@ -325,6 +368,7 @@ export const CIPHERS = {
         128: {
           options: { key: buf(16), iv: null, blockSize: 16 },
           node: nodeAES('aes-128-ecb', false),
+          forge: forgeAES('AES-ECB', false),
           aesjs: {
             encrypt: (buf, opts) => new aesjs.ModeOfOperation.ecb(opts.key).encrypt(buf),
             decrypt: (buf, opts) => new aesjs.ModeOfOperation.ecb(opts.key).decrypt(buf),
@@ -337,6 +381,7 @@ export const CIPHERS = {
         256: {
           options: { key: buf(32), iv: null, blockSize: 16 },
           node: nodeAES('aes-256-ecb', false),
+          forge: forgeAES('AES-ECB', false),
           aesjs: {
             encrypt: (buf, opts) => new aesjs.ModeOfOperation.ecb(opts.key).encrypt(buf),
             decrypt: (buf, opts) => new aesjs.ModeOfOperation.ecb(opts.key).decrypt(buf),
@@ -491,6 +536,7 @@ export const CIPHERS = {
         128: {
           options: { key: buf(16), iv: buf(12) },
           node: nodeGCM('aes-128-gcm'),
+          forge: forgeGCM,
           stablelib: {
             encrypt: (buf, opts) => new STABLE_GCM(new STABLE_AES(opts.key)).seal(opts.iv, buf),
             decrypt: (buf, opts) => new STABLE_GCM(new STABLE_AES(opts.key)).open(opts.iv, buf),
@@ -507,6 +553,7 @@ export const CIPHERS = {
         256: {
           options: { key: buf(32), iv: buf(12) },
           node: nodeGCM('aes-256-gcm'),
+          forge: forgeGCM,
           stablelib: {
             encrypt: (buf, opts) => new STABLE_GCM(new STABLE_AES(opts.key)).seal(opts.iv, buf),
             decrypt: (buf, opts) => new STABLE_GCM(new STABLE_AES(opts.key)).open(opts.iv, buf),
