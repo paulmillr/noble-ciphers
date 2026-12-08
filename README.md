@@ -60,10 +60,7 @@ const ciphertext = xchacha20poly1305(key, nonce).encrypt(data);
 - [Reuse array for input and output](#reuse-array-for-input-and-output)
 - [Randomness generation](#randomness-generation)
 - [Use password for encryption](#use-password-for-encryption)
-- [Internals](#internals):
-  [Picking a cipher](#picking-a-cipher) |
-  [How to encrypt properly](#how-to-encrypt-properly) |
-  [Encryption limits](#encryption-limits)
+- [Internals](#internals)
 - [Security](#security) | [Speed](#speed) | [Upgrading](#upgrading) | [Contributing & testing](#contributing--testing) | [License](#license)
 
 ### Implementations

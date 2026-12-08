@@ -1,6 +1,6 @@
 # Changelog for noble-ciphers
 
-## 2.5.0 (2026-12-06)
+## 2.5.0 (2026-12-08)
 
 1. Massive speed-up of AES and Poly1305-based AEADs: up to 3.6x!
 2. - **TypeScript 5.7+ is required**. Inputs are typed as `Uint8Array`, outputs as `Uint8Array<ArrayBuffer>`.
