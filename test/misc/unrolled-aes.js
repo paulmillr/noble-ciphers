@@ -364,6 +364,8 @@ function verifyMath() {
   )(XK, BLK, TE0, TE1, TE2, TE3, TD0, TD1, TD2, TD3, sbox, invSbox);
 
   const le32 = (b, i) => b[i] | (b[i + 1] << 8) | (b[i + 2] << 16) | (b[i + 3] << 24);
+  const words = (bytes) =>
+    Int32Array.from({ length: bytes.length / 4 }, (_, i) => le32(bytes, i * 4));
   const bswap = (n) =>
     ((n << 24) & 0xff000000) | ((n << 8) & 0xff0000) | ((n >>> 8) & 0xff00) | ((n >>> 24) & 0xff);
 
@@ -383,18 +385,18 @@ function verifyMath() {
       chain = aesEncryptSpec(key, inp);
       expectedCbc.set(chain, off);
     }
-    const gotCbc = new Uint8Array(80);
+    const gotCbc = new Int32Array(pt.length / 4);
     compiled.cbcEncLoop(
       le32(iv, 0),
       le32(iv, 4),
       le32(iv, 8),
       le32(iv, 12),
-      new Int32Array(pt.buffer),
-      new Int32Array(gotCbc.buffer),
+      words(pt),
+      gotCbc,
       20,
       tw - 40
     );
-    assert.deepEqual(gotCbc, expectedCbc, `cbcEncLoop AES-${keyLen * 8}`);
+    assert.deepEqual(gotCbc, words(expectedCbc), `cbcEncLoop AES-${keyLen * 8}`);
 
     // 2. Verify CTR chunk (both BE and LE) across 6 blocks.
     for (const isCtrLE of [false, true]) {
@@ -415,7 +417,7 @@ function verifyMath() {
         for (let j = 0; j < 16; j++) expectedCtr[b * 16 + j] = pt[(b * 16 + j) % 80] ^ ks[j];
       }
       const ctrSrc = Uint8Array.from({ length: 96 }, (_, i) => pt[i % 80]);
-      const ctrDst = new Uint8Array(96);
+      const ctrDst = new Int32Array(ctrSrc.length / 4);
       const k0 = XK[0],
         k1 = XK[1],
         k2 = XK[2],
@@ -491,13 +493,13 @@ function verifyMath() {
         ctrNum & 0xff,
         isCtrLE ? k0 & 0xff : k3 >>> 24,
         isCtrLE,
-        new Int32Array(ctrSrc.buffer),
-        new Int32Array(ctrDst.buffer),
+        words(ctrSrc),
+        ctrDst,
         0,
         24,
         tw - 32
       );
-      assert.deepEqual(ctrDst, expectedCtr, `ctrChunkR12Univ AES-${keyLen * 8} LE=${isCtrLE}`);
+      assert.deepEqual(ctrDst, words(expectedCtr), `ctrChunkR12Univ AES-${keyLen * 8} LE=${isCtrLE}`);
     }
 
     // 3. Verify CBC Decrypt recovers plaintext identically (and in-place).
@@ -518,18 +520,18 @@ function verifyMath() {
         TD2[sbox[(x >>> 16) & 0xff]] ^
         TD3[sbox[x >>> 24]];
     }
-    const decBuf = Uint8Array.from(expectedCbc);
+    const decBuf = words(expectedCbc);
     compiled.cbcDecLoop(
       le32(iv, 0),
       le32(iv, 4),
       le32(iv, 8),
       le32(iv, 12),
-      new Int32Array(decBuf.buffer),
-      new Int32Array(decBuf.buffer),
+      decBuf,
+      decBuf,
       20,
       tw - 40
     );
-    assert.deepEqual(decBuf, pt, `cbcDecLoop AES-${keyLen * 8}`);
+    assert.deepEqual(decBuf, words(pt), `cbcDecLoop AES-${keyLen * 8}`);
   }
 }
 
