@@ -351,22 +351,19 @@ The library has been audited:
   - Scope: everything
   - The audit has been funded by [OpenSats](https://opensats.org)
 
-We've started regular AI-assisted self-audits in Apr 2026.
-
-It is tested against property-based, cross-library and Wycheproof vectors,
-and is being fuzzed in [the separate repo](https://github.com/paulmillr/fuzzing).
-
-If you see anything unusual: investigate and report.
+Since 2.5.0, it's being scanned by [Anthropic OSS Scanner](https://github.com/anthropics/oss-scanner).
 
 ### Constant-timeness
 
-We're targeting algorithmic constant time. _JIT-compiler_ and _Garbage Collector_ make "constant time"
-extremely hard to achieve [timing attack](https://en.wikipedia.org/wiki/Timing_attack) resistance
-in a scripting language. Which means _any other JS library can't have
-constant-timeness_. Even statically typed Rust, a language without GC,
-[makes it harder to achieve constant-time](https://www.chosenplaintext.ca/open-source/rust-timing-shield/security)
-for some cases. If your goal is absolute security, don't use any JS lib — including bindings to native ones.
-Use low-level libraries & languages.
+We're targeting algorithmic constant time. In JavaScript, the JIT compiler
+(and, to a lesser degree, the garbage collector) make it impossible to *guarantee*
+[timing attack](https://en.wikipedia.org/wiki/Timing_attack) resistance:
+the engine may introduce secret-dependent branches or representation changes
+regardless of how the source is written. This applies to every pure-JS
+implementation, including this one. Even compiled languages without GC, such as Rust,
+[can have constant-time code undone by the optimizer](https://www.chosenplaintext.ca/open-source/rust-timing-shield/security).
+If you need strong side-channel guarantees, use audited native implementations
+and keep in mind that JS cannot reliably zeroize secrets in memory.
 
 The library uses T-tables for AES, which
 [leak access timings](https://cr.yp.to/antiforgery/cachetiming-20050414.pdf).
@@ -376,18 +373,11 @@ The analysis was mentioned in [hal-04652991](https://hal.science/hal-04652991/do
 
 ### Supply chain security
 
-- **Commits** are signed with PGP keys to prevent forgery. Be sure to verify the commit signatures
-- **Releases** are made transparently through token-less GitHub CI and Trusted Publishing. Be sure to verify the [provenance logs](https://docs.npmjs.com/generating-provenance-statements) for authenticity.
+- **Commits** are signed with PGP keys to prevent forgery.
+- **Releases** are made transparently through token-less GitHub CI and Trusted Publishing.
 - **Rare releasing** is practiced to minimize the need for re-audits by end-users.
 - **Dependencies** are minimized and strictly pinned to reduce supply-chain risk.
-  - We use as few dependencies as possible.
-  - Version ranges are locked, and changes are checked with npm-diff.
 - **Dev dependencies** are excluded from end-user installs; they’re only used for development and build steps.
-
-For this package, there are 0 dependencies; and a few dev dependencies:
-
-- jsbt is used for benchmarking / testing / build tooling and developed by the same author
-- prettier, fast-check and typescript are used for code quality / test generation / ts compilation
 
 ### Randomness
 
@@ -396,15 +386,6 @@ We rely on the built-in
 which is considered a cryptographically secure PRNG.
 
 Browsers have had weaknesses in the past - and could again - but implementing a userspace CSPRNG is even worse, as there’s no reliable userspace source of high-quality entropy.
-
-### Quantum computers
-
-Cryptographically relevant quantum computer, if built, will allow to
-utilize Grover's algorithm to break ciphers in 2^(n/2) operations, instead of 2^n.
-
-This means AES128 should be replaced with AES256. Salsa and ChaCha are already safe.
-
-Australian ASD prohibits AES128 [after 2030](https://www.cyber.gov.au/resources-business-and-government/essential-cyber-security/ism/cyber-security-guidelines/guidelines-cryptography).
 
 ## Speed
 
