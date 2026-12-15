@@ -30,14 +30,6 @@ Audited & minimal JS implementation of Salsa20, ChaCha and AES.
 
 > `npm install @noble/ciphers`
 
-> `deno add jsr:@noble/ciphers`
-
-We support all major platforms and runtimes.
-For React Native, you may need a
-[polyfill for getRandomValues](https://github.com/LinusU/react-native-get-random-values).
-A standalone file
-[noble-ciphers.js](https://github.com/paulmillr/noble-ciphers/releases) is also available.
-
 ```js
 // import * from '@noble/ciphers'; // Error: use sub-imports, to ensure small app size
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
@@ -59,7 +51,7 @@ const ciphertext = xchacha20poly1305(key, nonce).encrypt(data);
 - [Randomness generation](#randomness-generation)
 - [Use password for encryption](#use-password-for-encryption)
 - [Internals](#internals)
-- [Security](#security) | [Speed](#speed) | [Upgrading](#upgrading) | [Contributing & testing](#contributing--testing) | [License](#license)
+- [Security](#security) | [Speed](#speed) | [License](#license)
 
 ### Implementations
 
@@ -343,13 +335,10 @@ Check out [draft-irtf-cfrg-aead-limits](https://datatracker.ietf.org/doc/draft-i
 
 ## Security
 
-The library has been audited:
+The library has been audited at version 1.0.0, in Sep 2024, independently, by [cure53](https://cure53.de).
 
-- at version 1.0.0, in Sep 2024, independently, by [cure53](https://cure53.de)
-  - PDFs: [website](https://cure53.de/audit-report_noble-crypto-libs.pdf), [in-repo](./audit/2024-09-cure53-audit-nbl4.pdf)
-  - [Changes since audit](https://github.com/paulmillr/noble-ciphers/compare/1.0.0..main)
-  - Scope: everything
-  - The audit has been funded by [OpenSats](https://opensats.org)
+- PDFs: [website](https://cure53.de/audit-report_noble-crypto-libs.pdf), [in-repo](./audit/2024-09-cure53-audit-nbl4.pdf)
+- The audit has been funded by [OpenSats](https://opensats.org)
 
 Since 2.5.0, it's being scanned by [Anthropic OSS Scanner](https://github.com/anthropics/oss-scanner).
 
@@ -386,6 +375,53 @@ We rely on the built-in
 which is considered a cryptographically secure PRNG.
 
 Browsers have had weaknesses in the past - and could again - but implementing a userspace CSPRNG is even worse, as there’s no reliable userspace source of high-quality entropy.
+
+### Testing
+
+## Testing
+
+`npm install && npm run build && npm test` builds the code and runs the main suite.
+
+- **Reference vectors:** NIST SP 800-38A (AES ECB/CBC/CFB/OFB/CTR), NIST AES-CMAC and FF1
+  sample vectors, NIST ACVP / CAVP AES-CTR-DRBG, RFC 3394 / 5649 (AES-KW / KWP),
+  RFC 4493 (CMAC), RFC 5297 (AES-SIV), RFC 8452 (AES-GCM-SIV, POLYVAL), RFC 8439 (ChaCha20),
+  draft-arciszewski-xchacha-03 and libsodium (XChaCha20), StableLib (Salsa20, ChaCha20,
+  Poly1305, ChaCha20-Poly1305, XChaCha20-Poly1305), tweetnacl (secretbox)
+- **Wycheproof:** AES-GCM, AES-GCM-SIV, AES-CBC-PKCS5, AES-KW, AES-KWP, AES-SIV-CMAC,
+  ChaCha20-Poly1305, XChaCha20-Poly1305
+- **Daily coverage-guided fuzzing:** every day,
+  [noblefuzz](https://github.com/paulmillr/cryptofuzz/)
+  fuzzes the latest commit for ~2 hours. It is guided by branch coverage plus
+  algorithm, operation-combination, length-bucket and block-boundary features, and checks
+  every cipher result against Node/OpenSSL, libsodium (WASM), StableLib AES-SIV and
+  known-answer tests. Encoded keys, nonces and ciphertexts are mutated; rejection is a valid
+  outcome. The corpus persists between runs; failures are saved as replayable reproducers.
+  The fuzzer is itself mutation-tested: it caught 37/37 deliberately injected defect classes
+  in noble-ciphers
+- **Property-based tests:** seeded random inputs biased towards block-boundary lengths,
+  counter-wrap IVs, Poly1305 carry-wrap values, unaligned and `Buffer` views; checks
+  encrypt-then-tamper rejection for every AEAD, FF1 / BinaryFF1 bijection across radices,
+  and CSPRNG lifecycle (determinism, `addEntropy`, `clone`, `clean`)
+- **Cross-checks:** AES CTR/CBC/CFB/ECB/GCM, AES-KW/KWP, ChaCha20 and ChaCha20-Poly1305 are
+  compared against `node:crypto` (small inputs and 1MB). AES-GCM-SIV, long-IV GCM and CMAC are
+  checked against oracles built on `node:crypto` AES-ECB/CTR; GHASH / POLYVAL against a
+  pure-JS BigInt GF(2^128) oracle
+- **Reference implementations:** optimized AES, GCM, GCM-SIV, Salsa, ChaCha and Poly1305 are
+  compared against compact loop-based versions in `test/misc` over 4KB+ unaligned inputs;
+  unrolled AES and Poly1305 kernels are regenerated from spec constants and must match `src/`
+- **Misuse & hardening:** detached buffers, prototype pollution and cross-realm options,
+  overlapping / aliased input, output, nonce and key buffers, nonce copied at construction,
+  encrypt-once enforcement, invalid keys / nonces / AAD / padding, output wiped after failed
+  decryption, use after `destroy`
+- **Counter limits:** ChaCha / Salsa 32-bit counter overflow is rejected, libsodium-style
+  64-bit counters carry, AES-CTR 128-bit counters wrap around
+- **Sync/async parity:** WebCrypto AES CBC / CTR / GCM must produce the same bytes as the sync
+  versions, including `managedNonce` and CTR counter wraparound
+
+Additional suites (`slow` also runs daily in CI):
+
+- `npm run test:slow` - multi-hour 5GB large-input cross-tests against `node:crypto`
+- `npm run test:bun` - main suite on Bun
 
 ## Speed
 
@@ -439,35 +475,6 @@ stablelib        40.1 mib/sec · -121x
 noble            479 mib/sec
 tweetnacl        180 mib/sec · -2.7x
 ```
-
-## Upgrading
-
-Supported node.js versions:
-
-- v2: v20.19+ (ESM-only)
-- v1: v14.21+ (ESM & CJS)
-
-Changelog of v2, when upgrading from ciphers v1:
-
-- The package is now ESM-only. ESM can finally be loaded from common.js on node v20.19+
-- `.js` extension must be used for all modules
-    - Old: `@noble/ciphers/aes`
-    - New: `@noble/ciphers/aes.js`
-    - This simplifies working in browsers natively without transpilers
-- webcrypto: move `randomBytes` and `managedNonce` to `utils.js`
-- ghash, poly1305, polyval: only allow Uint8Array as hash inputs, prohibit `string`
-- utils: new abytes; remove ahash, toBytes
-- Remove modules `_assert` (use `utils`), `_micro` and `crypto` (use `webcrypto`)
-- Bump TS compilation target from es2020 to es2022
-- Massively improve error messages, make them more descriptive
-
-## Contributing & testing
-
-`npm install && npm run build && npm test` will build the code and run tests.
-Slow, multi-hour large-input tests are available separately: `npm run test:slow`.
-
-See [paulmillr.com/noble](https://paulmillr.com/noble/) for useful resources, articles,
-documentation and demos related to the library.
 
 ## License
 
