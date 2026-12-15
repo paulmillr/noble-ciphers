@@ -378,8 +378,6 @@ Browsers have had weaknesses in the past - and could again - but implementing a 
 
 ### Testing
 
-## Testing
-
 `npm install && npm run build && npm test` builds the code and runs the main suite.
 
 - **Reference vectors:** NIST SP 800-38A (AES ECB/CBC/CFB/OFB/CTR), NIST AES-CMAC and FF1
