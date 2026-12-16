@@ -223,8 +223,10 @@ export function _createCipher(
     output = getOutput(len, output, false);
     if (hasOutput) complexOverlapBytes(data, output);
     anumber(counter);
-    // See MAX_COUNTER policy note above: reject advanced explicit-counter requests before any wrap.
-    if (counter < 0 || counter >= MAX_COUNTER) throw new Error('arx: counter overflow');
+    // See MAX_COUNTER policy note above: reject counter overflow up front before writing to output.
+    const blocks = Math.ceil(len / BLOCK_LEN);
+    if (counter < 0 || counter >= MAX_COUNTER || (blocks > 0 && counter > MAX_COUNTER - blocks))
+      throw new Error('arx: counter overflow');
     const toClean = [];
 
     // Key & sigma

@@ -549,6 +549,13 @@ export function test(
   describe(`input validation (${variant})`, () => {
     const INVALID_BYTE_ARRAYS = TYPE_TEST.bytes;
 
+    it('managedNonce requires the advertised prefix length even for variable-IV GCM', () => {
+      for (const len of [8, 11, 13, 16]) {
+        const cipher = managedNonce(gcm, () => new Uint8Array(len))(new Uint8Array(16));
+        throws(() => cipher.encrypt(Uint8Array.of(1)), RangeError);
+      }
+    });
+
     it('resizing the nonce buffer after construction cannot bypass length checks', () => {
       const key = new Uint8Array(32).fill(1);
       const msg = new Uint8Array(16).fill(2);

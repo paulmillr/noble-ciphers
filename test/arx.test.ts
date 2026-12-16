@@ -716,11 +716,14 @@ export function test(
         salsaCore_small(sigma32_32, u32(key), u32(nonce8), ref, 0xfffffffe, 20);
         eql(new Uint8Array(ref.buffer.slice(0)), salsaOut);
       }
-      // One block past the boundary still throws.
+      // One block past the boundary still throws, without partially corrupting output/in-place data.
+      const overflowBuf = Uint8Array.from({ length: 65 }, (_, i) => i + 1);
+      const snapshot = overflowBuf.slice();
       throws(
-        () => chacha20(key, nonce12, new Uint8Array(65), undefined, 0xfffffffe),
+        () => chacha20(key, nonce12, overflowBuf, overflowBuf, 0xfffffffe),
         /arx: counter overflow/
       );
+      eql(overflowBuf, snapshot);
     });
   });
 
@@ -784,6 +787,7 @@ export function test(
       const key = Uint8Array.from({ length: 32 }, (_, i) => (i * 23 + 3) & 0xff);
       const backing = Uint8Array.from({ length: 4135 }, (_, i) => (i * 41 + 9) & 0xff);
       const aadBig = backing.subarray(1, 146); // 145B unaligned (>= 128B 2-way)
+      const aadChunked = backing.subarray(1, 4130); // 4129B unaligned (> 4 KB CHUNK_U8)
       for (const [name, prod, ref, nonceLen] of [
         ['chacha20poly1305', chacha20poly1305, chacha20poly1305_small, 12],
         ['xchacha20poly1305', xchacha20poly1305, xchacha20poly1305_small, 24],
@@ -791,7 +795,7 @@ export function test(
         const nonce = Uint8Array.from({ length: nonceLen }, (_, i) => (i * 13 + 5) & 0xff);
         for (const len of [0, 127, 128, 129, 160, 4129]) {
           const msg = backing.subarray(3, len + 3); // unaligned; 4129B crosses 4 KB CHUNK_U8
-          for (const aad of [undefined, aadBig]) {
+          for (const aad of [undefined, aadBig, ...(len === 4129 ? [aadChunked] : [])]) {
             const label = `${name} len=${len} aad=${aad ? aad.length : 0}`;
             const exp = ref(key, nonce, aad).encrypt(msg);
             const got = prod(key, nonce, aad).encrypt(msg);

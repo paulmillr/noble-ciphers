@@ -921,6 +921,7 @@ function ctrCounter(
   abytes(src);
   dst = getOutput(src.length, dst);
   complexOverlapBytes(src, dst);
+  if (overlapBytes(nonce, dst)) throw new RangeError('output overlapping nonce is not supported');
   const tw = loadXkToScratch(xk);
   try {
     ctrCoreXK(
@@ -960,6 +961,7 @@ function ctr32(
   abytes(src);
   dst = getOutput(src.length, dst);
   complexOverlapBytes(src, dst);
+  if (overlapBytes(nonce, dst)) throw new RangeError('output overlapping nonce is not supported');
   const tw = loadXkToScratch(xk);
   try {
     ctrCoreXK(

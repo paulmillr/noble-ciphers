@@ -131,6 +131,9 @@ export function test(
             unsafe.ctr32(xk, isLE, new Uint8Array(16), buf.subarray(16), buf.subarray(0, 48)),
             exp
           );
+          const nonce = buf.subarray(0, 16);
+          throws(() => unsafe.ctr32(xk, isLE, nonce, msg, buf.subarray(0, 48)), RangeError);
+          throws(() => unsafe.ctrCounter(xk, nonce, msg, buf.subarray(0, 48)), RangeError);
         }
       });
     it('rejects invalid keys before allocation and wipes plaintext copies', () => {

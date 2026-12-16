@@ -338,6 +338,28 @@ function nodeCmacRef(key: Uint8Array, msg: Uint8Array): Uint8Array {
   return nodeAesEcbBlock(key, x);
 }
 
+const P1305 = (1n << 130n) - 5n;
+const POLY1305_CLAMP = 0x0ffffffc0ffffffc0ffffffc0fffffffn;
+function leToBigInt(bytes: Uint8Array): bigint {
+  let r = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) r = (r << 8n) | BigInt(bytes[i]);
+  return r;
+}
+function poly1305BigRef(msg: Uint8Array, key: Uint8Array): Uint8Array {
+  const r = leToBigInt(key.subarray(0, 16)) & POLY1305_CLAMP;
+  const s = leToBigInt(key.subarray(16, 32));
+  let acc = 0n;
+  for (let i = 0; i < msg.length; i += 16) {
+    const chunk = msg.subarray(i, Math.min(i + 16, msg.length));
+    const n = leToBigInt(chunk) + (1n << BigInt(chunk.length * 8));
+    acc = ((acc + n) * r) % P1305;
+  }
+  acc = (acc + s) & ((1n << 128n) - 1n);
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) out[i] = Number((acc >> BigInt(i * 8)) & 0xffn);
+  return out;
+}
+
 describe('property', () => {
   if (!isDeno && NODE_CIPHERS.has('aes-128-ecb')) {
     it('AES block/stream/AEAD/wrap/CMAC & ChaCha: randomized node:crypto differential', () => {
@@ -768,6 +790,7 @@ describe('property', () => {
           }
           const kW = wrapBytes(key, offset, false);
           const mW = wrapBytes(msg, (offset + 1) & 7, true);
+          const expected = poly1305BigRef(msg, key);
           const oneShot = poly1305(mW.view, kW.view);
           const inc = poly1305
             .create(kW.view)
@@ -775,13 +798,134 @@ describe('property', () => {
             .update(mW.view.subarray(17, 130))
             .update(mW.view.subarray(130))
             .digest();
-          eql(inc, oneShot, 'poly1305 carry-wrap chunked vs one-shot');
+          eql(oneShot, expected, 'poly1305 carry-wrap one-shot vs BigInt ref');
+          eql(inc, expected, 'poly1305 carry-wrap chunked vs BigInt ref');
           assertUnmodified(kW, 'poly1305 key');
           assertUnmodified(mW, 'poly1305 msg');
         }
       ),
       { numRuns: 15 }
     );
+  });
+
+  it('dirty caller outputs & >4KB backward overlaps across output-capable ciphers', () => {
+    const key32 = Uint8Array.from({ length: 32 }, (_, i) => (i * 19 + 3) & 0xff);
+    const key16 = key32.subarray(0, 16);
+    const iv16 = Uint8Array.from({ length: 16 }, (_, i) => (i * 13 + 7) & 0xff);
+    const iv12 = iv16.subarray(0, 12);
+    const iv24 = Uint8Array.from({ length: 24 }, (_, i) => (i * 11 + 5) & 0xff);
+    const aad = Uint8Array.from({ length: 145 }, (_, i) => (i * 23 + 1) & 0xff);
+
+    for (const len of [0, 17, 129, 4113]) {
+      const msg = Uint8Array.from({ length: len }, (_, i) => (i * 37 + 9) & 0xff);
+      for (const shift of [0, 1, 4, 17]) {
+        const base = 32;
+        const dstOff = base - shift;
+        // AES CTR / CBC / ECB require 4-byte aligned dst; test both aligned & unaligned src.
+        const srcOff = base + (shift === 1 ? 1 : 0);
+        const alignedDst = dstOff & ~3;
+
+        // CTR
+        {
+          const exp = ctr(key16, iv16).encrypt(msg);
+          const buf = new Uint8Array(srcOff + len + 64).fill(0xa5);
+          buf.set(msg, srcOff);
+          const got = ctr(key16, iv16).encrypt(
+            buf.subarray(srcOff, srcOff + len),
+            buf.subarray(alignedDst, alignedDst + len)
+          );
+          eql(got, exp, `ctr dirty overlap len=${len} shift=${shift}`);
+        }
+        // CBC & ECB (encrypt + decrypt with PKCS#7 padding)
+        for (const [name, make] of [
+          ['cbc', () => cbc(key16, iv16)],
+          ['ecb', () => ecb(key16)],
+        ] as const) {
+          const exp = make().encrypt(msg);
+          const buf = new Uint8Array(srcOff + exp.length + 64).fill(0xa5);
+          buf.set(msg, srcOff);
+          const got = make().encrypt(
+            buf.subarray(srcOff, srcOff + len),
+            buf.subarray(alignedDst, alignedDst + exp.length)
+          );
+          eql(got, exp, `${name} enc dirty overlap len=${len} shift=${shift}`);
+          const decBuf = new Uint8Array(srcOff + exp.length + 64).fill(0xa5);
+          decBuf.set(exp, srcOff);
+          const dec = make().decrypt(
+            decBuf.subarray(srcOff, srcOff + exp.length),
+            decBuf.subarray(alignedDst, alignedDst + exp.length)
+          );
+          eql(dec, msg, `${name} dec dirty overlap len=${len} shift=${shift}`);
+        }
+        // ChaCha20 raw stream (unaligned dst allowed)
+        {
+          const exp = chacha20(key32, iv12, msg);
+          const buf = new Uint8Array(base + len + 64).fill(0xa5);
+          buf.set(msg, base);
+          eql(
+            chacha20(
+              key32,
+              iv12,
+              buf.subarray(base, base + len),
+              buf.subarray(dstOff, dstOff + len)
+            ),
+            exp,
+            `chacha20 dirty overlap len=${len} shift=${shift}`
+          );
+        }
+        // ChaCha20-Poly1305 & XChaCha20-Poly1305 (encrypt & decrypt, any overlap direction)
+        for (const [name, fn, iv] of [
+          ['chacha20poly1305', chacha20poly1305, iv12],
+          ['xchacha20poly1305', xchacha20poly1305, iv24],
+        ] as const) {
+          const exp = fn(key32, iv, aad).encrypt(msg);
+          const encBuf = new Uint8Array(base + exp.length + 64).fill(0xa5);
+          encBuf.set(msg, base);
+          eql(
+            fn(key32, iv, aad).encrypt(
+              encBuf.subarray(base, base + len),
+              encBuf.subarray(dstOff, dstOff + exp.length)
+            ),
+            exp,
+            `${name} enc dirty overlap len=${len} shift=${shift}`
+          );
+          const decBuf = new Uint8Array(base + exp.length + 64).fill(0xa5);
+          decBuf.set(exp, base);
+          eql(
+            fn(key32, iv, aad).decrypt(
+              decBuf.subarray(base, base + exp.length),
+              decBuf.subarray(dstOff, dstOff + len)
+            ),
+            msg,
+            `${name} dec dirty overlap len=${len} shift=${shift}`
+          );
+        }
+        // XSalsa20-Poly1305 (dirty caller workspace)
+        {
+          const exp = xsalsa20poly1305(key32, iv24).encrypt(msg);
+          const encBuf = new Uint8Array(base + len + 64).fill(0xa5);
+          encBuf.set(msg, base);
+          eql(
+            xsalsa20poly1305(key32, iv24).encrypt(
+              encBuf.subarray(base, base + len),
+              encBuf.subarray(dstOff, dstOff + len + 32)
+            ),
+            exp,
+            `xsalsa20poly1305 enc dirty overlap len=${len} shift=${shift}`
+          );
+          const decBuf = new Uint8Array(base + exp.length + 64).fill(0xa5);
+          decBuf.set(exp, base);
+          eql(
+            xsalsa20poly1305(key32, iv24).decrypt(
+              decBuf.subarray(base, base + exp.length),
+              decBuf.subarray(dstOff, dstOff + exp.length + 32)
+            ),
+            msg,
+            `xsalsa20poly1305 dec dirty overlap len=${len} shift=${shift}`
+          );
+        }
+      }
+    }
   });
 
   it('FF1 & BinaryFF1 bijection across radices', () => {

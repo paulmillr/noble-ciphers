@@ -1343,7 +1343,7 @@ export type CipherWithNonce = ((
  * `2**-50`. Stretching to `2**32` (4B) messages would raise that chance to
  * `2**-33`, still negligible but creeping up.
  * @param fn - Cipher constructor that expects a nonce.
- * @param randomBytes_ - Random-byte source used for nonce generation.
+ * @param randomBytes_ - Random-byte source returning exactly the requested number of bytes.
  * @returns Cipher constructor that prepends the nonce to ciphertext.
  * @throws On wrong argument types. {@link TypeError}
  * @throws On invalid nonce lengths observed at wrapper construction or use. {@link RangeError}
@@ -1385,7 +1385,9 @@ export function managedNonce<T extends CipherWithNonce>(
     encrypt(plaintext: Uint8Array, output: unknown = undefined) {
       abytes(plaintext, undefined, 'data');
       if (output !== undefined) throw new TypeError('cipher output not supported');
-      const nonce = randomBytes_(nonceLength);
+      // Decrypt splits at a fixed offset even for variable-IV ciphers. Keep our own prefix
+      // across async encryption in case the next RNG call reuses the same storage.
+      const nonce = copyBytes(abytes(randomBytes_(nonceLength), nonceLength, 'nonce'));
       const encrypted = fn(key, nonce, ...args).encrypt(plaintext);
       // @ts-ignore
       if (encrypted instanceof Promise)

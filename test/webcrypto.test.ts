@@ -14,6 +14,24 @@ export function test(variant = 'noble', platform = { cbc, ctr, gcm, web }, { des
       ctr: { sync: ctr, async: web.ctr },
       gcm: { sync: gcm, async: web.gcm },
     };
+    it('managedNonce preserves each nonce when concurrent calls reuse RNG storage', async () => {
+      const key = new Uint8Array(32).fill(1);
+      const msg = Uint8Array.of(1, 2, 3);
+      for (const { sync, async } of Object.values(ciphers)) {
+        const buf = new Uint8Array(sync.nonceLength);
+        let next = 0;
+        const cipher = managedNonce(async, () => buf.fill(++next))(key);
+        const pending = [cipher.encrypt(msg), cipher.encrypt(msg)];
+        buf.fill(0);
+        const results = await Promise.all(pending);
+        for (const [i, result] of results.entries()) {
+          const nonce = new Uint8Array(sync.nonceLength).fill(i + 1);
+          eql(result.subarray(0, nonce.length), nonce);
+          eql(result.subarray(nonce.length), sync(key, nonce).encrypt(msg));
+          eql(await cipher.decrypt(result), msg);
+        }
+      }
+    });
     it('owns the nonce (no reuse after caller mutation)', async () => {
       const key = new Uint8Array(32).fill(1);
       const msg = new Uint8Array(32).fill(3);
