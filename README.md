@@ -6,9 +6,7 @@ Audited & minimal JS implementation of Salsa20, ChaCha and AES.
 - 🪶 Minimal: 2.5KB (gzipped) ChaCha, unused code is excluded from your builds
 - 🏎 Fast: hand-optimized, 6x faster than node-forge
 - 🔍 Reliable: cross-library / wycheproof tests ensure correctness
-- 💼 AES: ECB, CBC, CTR, CFB, GCM, GCM-SIV & AES-SIV, AESKW, AESKWP, FF1
-- 💃 Salsa20, ChaCha, XSalsa20, XChaCha, Poly1305
-- 🥈 Wrapper with identical API over native WebCrypto
+- 💃 Salsa20, ChaCha, AES (ECB, CBC, CTR, CFB, GCM, SIV, AESKW, AESKWP)
 
 ### This library belongs to _noble_ cryptography
 
