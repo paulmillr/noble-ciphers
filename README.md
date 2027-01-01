@@ -4,7 +4,7 @@ Audited & minimal JS implementation of Salsa20, ChaCha and AES.
 
 - 🔒 [**Audited**](#security) by an independent security firm
 - 🪶 Minimal: 2.5KB (gzipped) ChaCha, unused code is excluded from your builds
-- 🏎 Fast: hand-optimized, 6x faster than node-forge
+- 🏎 Fast: 540mb/s for chacha20poly1305, 6x faster than node-forge
 - 🔍 Reliable: cross-library / wycheproof tests ensure correctness
 - 💃 Salsa20, ChaCha, AES (ECB, CBC, CTR, CFB, GCM, SIV, AESKW, AESKWP)
 
